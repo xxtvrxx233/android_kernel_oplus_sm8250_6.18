@@ -32,7 +32,7 @@
       "partition": "oplusreserve5",
       "panel_family": "amb655x",
       "dtb_name": "qcom/sm8250-oplus-21615.dtb",
-      "dts_ready": false
+      "dts_ready": true
     }
   },
   "family_projects": {
