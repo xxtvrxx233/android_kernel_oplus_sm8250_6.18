@@ -300,6 +300,90 @@ reserved-memory {
 	};
 };
 
+
+/* rivena 的 PM8008 为 camera rails、IRQ 与辅助电源提供接口。 */
+&i2c2 {
+	clock-frequency = <400000>;
+	status = "okay";
+
+	pm8008: pmic@8 {
+		compatible = "qcom,pm8008";
+		reg = <0x8>;
+		interrupt-parent = <&tlmm>;
+		interrupts = <63 IRQ_TYPE_EDGE_RISING>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&rivena_pm8008_active &rivena_pm8008_interrupt>;
+
+		vdd-l1-l2-supply = <&vreg_s8c_1p3>;
+		vdd-l3-l4-supply = <&vreg_bob>;
+		vdd-l5-supply = <&vreg_s5a_1p9>;
+		vdd-l6-supply = <&vreg_bob>;
+		vdd-l7-supply = <&vreg_bob>;
+
+		regulators {
+			pm8008_l1: ldo1 {
+				regulator-name = "rivena_pm8008_l1";
+				regulator-min-microvolt = <1050000>;
+				regulator-max-microvolt = <1100000>;
+			};
+
+			pm8008_l2: ldo2 {
+				regulator-name = "rivena_pm8008_l2";
+				regulator-min-microvolt = <1200000>;
+				regulator-max-microvolt = <1200000>;
+			};
+
+			pm8008_l3: ldo3 {
+				regulator-name = "rivena_pm8008_l3";
+				regulator-min-microvolt = <2800000>;
+				regulator-max-microvolt = <2900000>;
+			};
+
+			pm8008_l4: ldo4 {
+				regulator-name = "rivena_pm8008_l4";
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <2900000>;
+			};
+
+			pm8008_l5: ldo5 {
+				regulator-name = "rivena_pm8008_l5";
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <1800000>;
+			};
+
+			pm8008_l6: ldo6 {
+				regulator-name = "rivena_pm8008_l6";
+				regulator-min-microvolt = <1500000>;
+				regulator-max-microvolt = <2900000>;
+			};
+
+			pm8008_l7: ldo7 {
+				regulator-name = "rivena_pm8008_l7";
+				regulator-min-microvolt = <1500000>;
+				regulator-max-microvolt = <2900000>;
+			};
+		};
+	};
+};
+
+&tlmm {
+	rivena_pm8008_active: rivena-pm8008-active-state {
+		pins = "gpio112";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+		output-high;
+	};
+
+	rivena_pm8008_interrupt: rivena-pm8008-interrupt-state {
+		pins = "gpio63";
+		function = "gpio";
+		bias-disable;
+		input-enable;
+	};
+};
+
+
 /* rivena 的 TFA98xx 左右声道顺序与公共默认值相反。 */
 &tfa98xx_34 {
 	tfa_channel = <1>;
