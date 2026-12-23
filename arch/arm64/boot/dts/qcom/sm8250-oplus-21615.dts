@@ -299,3 +299,12 @@ reserved-memory {
 		bias-pull-up;
 	};
 };
+
+/* rivena 的 TFA98xx 左右声道顺序与公共默认值相反。 */
+&tfa98xx_34 {
+	tfa_channel = <1>;
+};
+
+&tfa98xx_35 {
+	tfa_channel = <0>;
+};
