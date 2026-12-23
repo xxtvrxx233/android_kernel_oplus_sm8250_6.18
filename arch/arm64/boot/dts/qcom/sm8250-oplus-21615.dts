@@ -384,6 +384,8 @@ reserved-memory {
 };
 
 
+#include "sm8250-oplus-21615-camera.dtsi"
+
 /* rivena 的 TFA98xx 左右声道顺序与公共默认值相反。 */
 &tfa98xx_34 {
 	tfa_channel = <1>;
