@@ -17,12 +17,14 @@
 #include <linux/elf.h>
 #include <linux/init.h>
 #include <linux/kernel.h>
+#include <linux/of_fdt.h>
 #include <linux/personality.h>
 #include <linux/preempt.h>
 #include <linux/printk.h>
 #include <linux/seq_file.h>
 #include <linux/sched.h>
 #include <linux/smp.h>
+#include <linux/sys_soc.h>
 #include <linux/delay.h>
 
 #include <trace/hooks/cpuinfo.h>
@@ -34,6 +36,7 @@
  */
 DEFINE_PER_CPU(struct cpuinfo_arm64, cpu_data);
 static struct cpuinfo_arm64 boot_cpu_data;
+static char machine_name[128];
 
 static inline const char *icache_policy_str(int l1ip)
 {
@@ -273,6 +276,15 @@ static int c_show(struct seq_file *m, void *v)
 	seq_printf(m, "CPU variant\t: 0x%x\n", MIDR_VARIANT(midr));
 	seq_printf(m, "CPU part\t: 0x%03x\n", MIDR_PARTNUM(midr));
 	seq_printf(m, "CPU revision\t: %d\n\n", MIDR_REVISION(midr));
+
+	{
+		char hw_name[128];
+
+		if (soc_device_get_hardware_name(hw_name, sizeof(hw_name)))
+			seq_printf(m, "Hardware\t: %s\n", hw_name);
+		else if (machine_name[0])
+			seq_printf(m, "Hardware\t: %s\n", machine_name);
+	}
 
 	trace_android_rvh_cpuinfo_c_show(m);
 
@@ -532,8 +544,14 @@ void cpuinfo_store_cpu(void)
 void __init cpuinfo_store_boot_cpu(void)
 {
 	struct cpuinfo_arm64 *info = &per_cpu(cpu_data, 0);
+	const char *name;
+
 	__cpuinfo_store_cpu(info);
 
 	boot_cpu_data = *info;
 	init_cpu_features(&boot_cpu_data);
+
+	name = of_flat_dt_get_machine_name();
+	if (name)
+		strscpy(machine_name, name, sizeof(machine_name));
 }
