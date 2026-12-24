@@ -484,6 +484,12 @@ static void s6sy792_release_contacts(struct s6sy792 *ts)
 	input_sync(ts->input);
 }
 
+static bool s6sy792_fod_area_valid(const struct s6sy792 *ts)
+{
+	return ts->fod_area[1] > ts->fod_area[0] &&
+	       ts->fod_area[3] > ts->fod_area[2];
+}
+
 /* --- Event handling (16-byte RMX3366 layout) --- */
 static int s6sy792_drain_events(struct s6sy792 *ts)
 {
@@ -528,11 +534,16 @@ static int s6sy792_drain_events(struct s6sy792 *ts)
 		}
 		/* Touch-hold event carries the optical fingerprint state. */
 		if (first.type == S6SY792_STATUS_TYPE_VENDOR &&
-		    first.id == S6SY792_STATUS_TOUCHHOLD && g_tp_fp_enable) {
+		    first.id == S6SY792_STATUS_TOUCHHOLD && g_tp_fp_enable &&
+		    !s6sy792_fod_area_valid(ts)) {
 			struct fp_underscreen_info fp_info = { 0 };
-			bool down = first.data0 == 0x01;
+			bool down;
 			u16 x, y;
 
+			if (first.data0 != 0x01 && first.data0 != 0x00)
+				return -EAGAIN;
+
+			down = first.data0 == 0x01;
 			x = ts->event[3] | ((ts->event[4] & 0xf0) << 4);
 			y = ((ts->event[4] & 0x0f) << 8) | ts->event[5];
 			fp_info.touch_state = down ? 1 : 0;
@@ -566,8 +577,7 @@ static void s6sy792_report_events(struct s6sy792 *ts, unsigned int count)
 {
 	bool active[S6SY792_MAX_CONTACTS] = { false };
 	unsigned int i;
-	bool fod_area_valid = ts->fod_area[1] > ts->fod_area[0] &&
-			      ts->fod_area[3] > ts->fod_area[2];
+	bool fod_area_valid = s6sy792_fod_area_valid(ts);
 	bool fod_now = false;
 	u16 fod_x = 0, fod_y = 0;
 
@@ -616,7 +626,7 @@ static void s6sy792_report_events(struct s6sy792 *ts, unsigned int count)
 	input_sync(ts->input);
 	s6sy792_tb_kick();
 
-	if (fod_now != g_tp_fod_down) {
+	if (fod_area_valid && fod_now != g_tp_fod_down) {
 		struct fp_underscreen_info fp_info = {
 			.touch_state = fod_now ? 1 : 0,
 			.area_rate = fod_now ? 50 : 0,
