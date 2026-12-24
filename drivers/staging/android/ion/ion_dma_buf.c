@@ -340,8 +340,8 @@ bool ion_qseecom_cma_buffer(struct dma_buf *dmabuf)
 
 	buffer = dmabuf->priv;
 	return buffer->heap->type == ION_HEAP_TYPE_DMA &&
-	       (buffer->heap->id == 19 || buffer->heap->id == 26 ||
-		buffer->heap->id == 27);
+	       (buffer->heap->id == 14 || buffer->heap->id == 19 ||
+		buffer->heap->id == 26 || buffer->heap->id == 27);
 }
 #endif
 

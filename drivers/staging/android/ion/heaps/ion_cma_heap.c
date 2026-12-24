@@ -19,14 +19,26 @@
 struct ion_cma_heap {
 	struct ion_heap heap;
 	struct cma *cma;
-} cma_heaps[3];
+} cma_heaps[4];
 
 #define to_cma_heap(x) container_of(x, struct ion_cma_heap, heap)
 
+/*
+ * Oplus Goodix fingerprint HAL allocates its 4 MiB shared buffer with the
+ * legacy QCOM secure-carveout heap (heap id 14, ION_FLAG_SECURE |
+ * ION_FLAG_CP_CDSP). SM8250 has no hypervisor-backed secure carveout in this
+ * mainline ION driver, but the buffer must remain a single contiguous CMA
+ * allocation accepted by the legacy QSEECom shmbridge path. Back heap 14 with
+ * the user_contig CMA pool, which is already registered as a QSEECom shmbridge.
+ */
+#define SM8250_ION_FLAG_SECURE			BIT(31)
+#define SM8250_ION_FLAG_CP_CDSP			BIT(29)
+#define SM8250_ION_SECURE_CARVEOUT_HEAP_ID	14
+
 /* ION CMA heap operations functions */
-static int ion_cma_allocate(struct ion_heap *heap, struct ion_buffer *buffer,
-			    unsigned long len,
-			    unsigned long flags)
+static int __ion_cma_allocate(struct ion_heap *heap, struct ion_buffer *buffer,
+			      unsigned long len,
+			      unsigned long flags)
 {
 	struct ion_cma_heap *cma_heap = to_cma_heap(heap);
 	struct sg_table *table;
@@ -35,9 +47,6 @@ static int ion_cma_allocate(struct ion_heap *heap, struct ion_buffer *buffer,
 	unsigned long nr_pages = size >> PAGE_SHIFT;
 	unsigned long align = get_order(size);
 	int ret;
-
-	if (flags & ~ION_FLAG_CACHED)
-		return -EINVAL;
 
 	if (align > CONFIG_CMA_ALIGNMENT)
 		align = CONFIG_CMA_ALIGNMENT;
@@ -86,6 +95,29 @@ err:
 	return -ENOMEM;
 }
 
+static int ion_cma_allocate(struct ion_heap *heap, struct ion_buffer *buffer,
+			    unsigned long len,
+			    unsigned long flags)
+{
+	if (flags & ~ION_FLAG_CACHED)
+		return -EINVAL;
+
+	return __ion_cma_allocate(heap, buffer, len, flags);
+}
+
+static int ion_cma_secure_compat_allocate(struct ion_heap *heap,
+					  struct ion_buffer *buffer,
+					  unsigned long len,
+					  unsigned long flags)
+{
+	if (flags & ~(ION_FLAG_CACHED | SM8250_ION_FLAG_SECURE |
+		      SM8250_ION_FLAG_CP_CDSP))
+		return -EINVAL;
+
+	buffer->flags = flags & ION_FLAG_CACHED;
+	return __ion_cma_allocate(heap, buffer, len, buffer->flags);
+}
+
 static void ion_cma_free(struct ion_buffer *buffer)
 {
 	struct ion_cma_heap *cma_heap = to_cma_heap(buffer->heap);
@@ -101,6 +133,11 @@ static void ion_cma_free(struct ion_buffer *buffer)
 
 static struct ion_heap_ops ion_cma_ops = {
 	.allocate = ion_cma_allocate,
+	.free = ion_cma_free,
+};
+
+static struct ion_heap_ops ion_cma_secure_compat_ops = {
+	.allocate = ion_cma_secure_compat_allocate,
 	.free = ion_cma_free,
 };
 
@@ -143,6 +180,26 @@ static int __ion_add_cma_heap(struct cma *cma, void *data)
 		return ret;
 
 	++*cma_nr;
+
+	/* Compatibility secure-carveout heap 14 for Goodix fingerprint. */
+	if (!strcmp(pool_name, "user_contig_region")) {
+		if (*cma_nr >= ARRAY_SIZE(cma_heaps))
+			return -EINVAL;
+
+		cma_heap = &cma_heaps[*cma_nr];
+		cma_heap->heap.ops = &ion_cma_secure_compat_ops;
+		cma_heap->heap.type = ION_HEAP_TYPE_DMA;
+		cma_heap->heap.name = "secure_carveout";
+		cma_heap->heap.id = BIT(SM8250_ION_SECURE_CARVEOUT_HEAP_ID);
+		cma_heap->cma = cma;
+
+		ret = ion_device_add_heap(&cma_heap->heap);
+		if (ret)
+			return ret;
+
+		++*cma_nr;
+	}
+
 	return 0;
 }
 
