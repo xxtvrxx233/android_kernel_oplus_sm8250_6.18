@@ -647,11 +647,40 @@ static void _dpu_crtc_blend_setup(struct drm_crtc *crtc)
  * DRM_IOCTL_MODE_PAGE_FLIP and are cached in the dpu_crtc->event.
  * @crtc: Pointer to drm crtc structure
  */
+static void _dpu_crtc_signal_retire_fence(struct drm_crtc *crtc, bool include_state)
+{
+	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
+	struct drm_device *dev = crtc->dev;
+	struct dma_fence *armed = NULL;
+	struct dma_fence *pending = NULL;
+	unsigned long flags;
+
+	spin_lock_irqsave(&dev->event_lock, flags);
+	armed = dpu_crtc->sde_retire_fence;
+	dpu_crtc->sde_retire_fence = NULL;
+	if (include_state && crtc->state && crtc->state->sde_retire_fence) {
+		pending = crtc->state->sde_retire_fence;
+		crtc->state->sde_retire_fence = NULL;
+	}
+	spin_unlock_irqrestore(&dev->event_lock, flags);
+
+	if (armed) {
+		dma_fence_signal(armed);
+		dma_fence_put(armed);
+	}
+	if (pending) {
+		dma_fence_signal(pending);
+		dma_fence_put(pending);
+	}
+}
+
 static void _dpu_crtc_complete_flip(struct drm_crtc *crtc)
 {
 	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
 	struct drm_device *dev = crtc->dev;
 	unsigned long flags;
+
+	_dpu_crtc_signal_retire_fence(crtc, false);
 
 	spin_lock_irqsave(&dev->event_lock, flags);
 	if (dpu_crtc->event) {
@@ -705,6 +734,8 @@ void dpu_crtc_vblank_callback(struct drm_crtc *crtc)
 		dpu_crtc->vblank_cb_count++;
 
 	dpu_crtc_get_crc(crtc);
+
+	_dpu_crtc_signal_retire_fence(crtc, false);
 
 	drm_crtc_handle_vblank(crtc);
 	trace_dpu_crtc_vblank_cb(DRMID(crtc));
@@ -893,11 +924,15 @@ static void _dpu_crtc_setup_cp_blocks(struct drm_crtc *crtc)
 		if (!dspp || !dspp->ops.setup_pcc)
 			continue;
 
-		if (!state->ctm) {
-			dspp->ops.setup_pcc(dspp, NULL);
-		} else {
+		if (state->sde_pcc_blob &&
+		    state->sde_pcc_blob->length >= sizeof(struct dpu_hw_pcc_v4_cfg) &&
+		    dspp->ops.setup_pcc_v4) {
+			dspp->ops.setup_pcc_v4(dspp, state->sde_pcc_blob->data);
+		} else if (state->ctm) {
 			_dpu_crtc_get_pcc_coeff(state, &cfg);
 			dspp->ops.setup_pcc(dspp, &cfg);
+		} else {
+			dspp->ops.setup_pcc(dspp, NULL);
 		}
 
 		/* stage config flush mask */
@@ -1128,7 +1163,38 @@ void dpu_crtc_commit_kickoff(struct drm_crtc *crtc)
 
 		dpu_vbif_clear_errors(dpu_kms);
 
+		if (cstate->seamless_fps_switch) {
+			int vrefresh = drm_mode_vrefresh(&crtc->state->adjusted_mode);
+			int ret = oplus_display_set_refresh_rate(vrefresh);
+
+			if (ret)
+				DPU_ERROR("crtc%d seamless fps %d failed: %d\n",
+					  crtc->base.id, vrefresh, ret);
+			drm_for_each_encoder_mask(encoder, crtc->dev,
+						  crtc->state->encoder_mask)
+				dpu_encoder_update_seamless_mode(encoder,
+								 &crtc->state->adjusted_mode);
+			drm_calc_timestamping_constants(crtc,
+							&crtc->state->adjusted_mode);
+			cstate->seamless_fps_switch = false;
+		}
+
 		if (of_machine_is_compatible("qcom,sm8250")) {
+			struct dma_fence *stale_retire = NULL;
+			unsigned long rflags;
+
+			spin_lock_irqsave(&crtc->dev->event_lock, rflags);
+			if (crtc->state->sde_retire_fence) {
+				stale_retire = dpu_crtc->sde_retire_fence;
+				dpu_crtc->sde_retire_fence = crtc->state->sde_retire_fence;
+				crtc->state->sde_retire_fence = NULL;
+			}
+			spin_unlock_irqrestore(&crtc->dev->event_lock, rflags);
+			if (stale_retire) {
+				dma_fence_signal(stale_retire);
+				dma_fence_put(stale_retire);
+			}
+
 			reinit_completion(&dpu_crtc->frame_done_comp);
 			atomic_inc(&dpu_crtc->frame_pending);
 			dpu_crtc->play_count++;
@@ -1184,6 +1250,8 @@ static struct drm_crtc_state *dpu_crtc_duplicate_state(struct drm_crtc *crtc)
 		DPU_ERROR("failed to allocate state\n");
 		return NULL;
 	}
+
+	cstate->seamless_fps_switch = false;
 
 	/* duplicate base helper */
 	__drm_atomic_helper_crtc_duplicate_state(crtc, &cstate->base);
@@ -1273,6 +1341,8 @@ static void dpu_crtc_disable(struct drm_crtc *crtc,
 	/* disable clk & bw control until clk & bw properties are set */
 	cstate->bw_control = false;
 	cstate->bw_split_vote = false;
+
+	_dpu_crtc_signal_retire_fence(crtc, true);
 
 	if (crtc->state->event && !crtc->state->active) {
 		spin_lock_irqsave(&crtc->dev->event_lock, flags);
@@ -1430,7 +1500,9 @@ static struct msm_display_topology dpu_crtc_get_topology(
 	else
 		topology.num_lm = 1;
 
-	if (crtc_state->ctm)
+	if (crtc_state->ctm || crtc_state->sde_pcc_blob ||
+	    (of_machine_is_compatible("qcom,sm8250") &&
+	     dpu_kms->catalog->dspp_count && !topology.cwb_enabled))
 		topology.num_dspp = topology.num_lm;
 
 	return topology;
@@ -1540,6 +1612,25 @@ static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
 	int rc = 0;
 
 	bool needs_dirtyfb = dpu_crtc_needs_dirtyfb(crtc_state);
+
+	if (of_machine_is_compatible("qcom,sm8250") &&
+	    crtc_state->mode_changed && !crtc_state->active_changed &&
+	    !crtc_state->connectors_changed) {
+		struct drm_crtc_state *old_crtc_state =
+			drm_atomic_get_old_crtc_state(state, crtc);
+
+		if (old_crtc_state && old_crtc_state->active && crtc_state->active &&
+		    old_crtc_state->enable && crtc_state->enable &&
+		    old_crtc_state->mode.hdisplay == crtc_state->mode.hdisplay &&
+		    old_crtc_state->mode.vdisplay == crtc_state->mode.vdisplay &&
+		    drm_mode_vrefresh(&old_crtc_state->mode) !=
+		    drm_mode_vrefresh(&crtc_state->mode) &&
+		    dpu_crtc_get_intf_mode(crtc) == INTF_MODE_CMD &&
+		    oplus_display_supports_seamless_fps()) {
+			crtc_state->mode_changed = false;
+			cstate->seamless_fps_switch = true;
+		}
+	}
 
 	/* don't reallocate resources if only ACTIVE has beeen changed */
 	if (crtc_state->mode_changed || crtc_state->connectors_changed) {

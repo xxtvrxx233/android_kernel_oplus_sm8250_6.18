@@ -158,6 +158,7 @@ struct dpu_crtc {
 	char name[DPU_CRTC_NAME_SIZE];
 
 	struct drm_pending_vblank_event *event;
+	struct dma_fence *sde_retire_fence;
 	u32 vsync_count;
 
 	u32 vblank_cb_count;
@@ -225,6 +226,7 @@ struct dpu_crtc_state {
 
 	enum dpu_crtc_crc_source crc_source;
 	int crc_frame_skip_count;
+	bool seamless_fps_switch;
 };
 
 #define to_dpu_crtc_state(x) \

@@ -402,7 +402,17 @@ static bool sm8250_sde_property(struct drm_property *property, const char *name)
 static bool sm8250_sde_crtc_noop_property(struct drm_property *property)
 {
 	static const char * const names[] = {
-		"SDE_DSPP_PCC_V4",
+		"SDE_DSPP_IGC_V3",
+		"SDE_DSPP_GAMUT_V4",
+		"SDE_DSPP_GC_V1",
+		"SDE_DSPP_PA_HSIC_V1",
+		"SDE_DSPP_PA_SIXZONE_V1",
+		"SDE_DSPP_PA_MEMCOL_SKIN_V1",
+		"SDE_DSPP_PA_MEMCOL_SKY_V1",
+		"SDE_DSPP_PA_MEMCOL_FOLIAGE_V1",
+		"SDE_DSPP_PA_MEMCOL_PROT_V1",
+		"SDE_DSPP_PA_DITHER_V1",
+		"SDE_LM_GC_V1",
 		"SDE_DSPP_AD_V4_MODE",
 		"SDE_DSPP_AD_V4_INIT",
 		"SDE_DSPP_AD_V4_CFG",
@@ -453,6 +463,13 @@ static int drm_atomic_crtc_set_property(struct drm_crtc *crtc,
 	if (sm8250_sde_property(property, "output_fence"))
 		return sm8250_sde_set_fence_ptr(
 			&state->state->crtcs[drm_crtc_index(crtc)].sde_output_fence_ptr, val);
+	if (sm8250_sde_property(property, "SDE_DSPP_PCC_V4")) {
+		ret = drm_property_replace_blob_from_id(dev,
+					&state->sde_pcc_blob,
+					val, -1, -1, &replaced);
+		state->color_mgmt_changed |= replaced;
+		return ret;
+	}
 	if (sm8250_sde_crtc_noop_property(property))
 		return 0;
 	if (property == config->prop_active)
@@ -534,6 +551,8 @@ drm_atomic_crtc_get_property(struct drm_crtc *crtc,
 		*val = (state->ctm) ? state->ctm->base.id : 0;
 	else if (property == config->gamma_lut_property)
 		*val = (state->gamma_lut) ? state->gamma_lut->base.id : 0;
+	else if (sm8250_sde_property(property, "SDE_DSPP_PCC_V4"))
+		*val = state->sde_pcc_blob ? state->sde_pcc_blob->base.id : 0;
 	else if (property == config->prop_out_fence_ptr ||
 		 sm8250_sde_property(property, "output_fence") ||
 		 sm8250_sde_crtc_noop_property(property))
@@ -964,6 +983,8 @@ static int drm_atomic_connector_set_property(struct drm_connector *connector,
 		return sm8250_sde_set_fence_ptr(
 			&state->state->connectors[drm_connector_index(connector)].sde_retire_fence_ptr,
 			val);
+	} else if (sm8250_sde_property(property, "SDE_PP_DITHER_V1")) {
+		return 0;
 	} else if (property == config->writeback_out_fence_ptr_property) {
 		s32 __user *fence_ptr = u64_to_user_ptr(val);
 
@@ -1053,7 +1074,8 @@ drm_atomic_connector_get_property(struct drm_connector *connector,
 		/* Writeback framebuffer is one-shot, write and forget */
 		*val = 0;
 	} else if (property == config->writeback_out_fence_ptr_property ||
-		   sm8250_sde_property(property, "RETIRE_FENCE")) {
+		   sm8250_sde_property(property, "RETIRE_FENCE") ||
+		   sm8250_sde_property(property, "SDE_PP_DITHER_V1")) {
 		*val = 0;
 	} else if (property == connector->max_bpc_property) {
 		*val = state->max_requested_bpc;
@@ -1463,6 +1485,33 @@ static int sm8250_sde_prepare_fence(struct drm_crtc *crtc,
 	return setup_out_fence(f, fence);
 }
 
+static int sm8250_sde_prepare_retire_fence(struct drm_crtc *crtc,
+					   struct drm_crtc_state *crtc_state,
+					   s64 __user *ptr,
+					   struct drm_out_fence_state **fence_state,
+					   unsigned int *num_fences)
+{
+	struct drm_out_fence_state *f;
+	struct dma_fence *fence;
+
+	fence = crtc_state->sde_retire_fence;
+	if (!fence) {
+		fence = drm_crtc_create_fence(crtc);
+		if (!fence)
+			return -ENOMEM;
+		crtc_state->sde_retire_fence = fence;
+	}
+
+	f = krealloc_array(*fence_state, *num_fences + 1, sizeof(*f), GFP_KERNEL);
+	if (!f)
+		return -ENOMEM;
+	*fence_state = f;
+	f = &f[(*num_fences)++];
+	*f = (struct drm_out_fence_state) { .sde_fence_ptr = ptr };
+
+	return setup_out_fence(f, fence);
+}
+
 static int prepare_signaling(struct drm_device *dev,
 				  struct drm_atomic_state *state,
 				  struct drm_mode_atomic *arg,
@@ -1560,7 +1609,7 @@ static int prepare_signaling(struct drm_device *dev,
 			crtc_state = drm_atomic_get_crtc_state(state, crtc);
 			if (IS_ERR(crtc_state))
 				return PTR_ERR(crtc_state);
-			ret = sm8250_sde_prepare_fence(crtc, crtc_state,
+			ret = sm8250_sde_prepare_retire_fence(crtc, crtc_state,
 					state->connectors[i].sde_retire_fence_ptr,
 					fence_state, num_fences);
 			if (ret)
@@ -1646,6 +1695,10 @@ static void complete_signaling(struct drm_device *dev,
 				drm_crtc_commit_put(crtc_state->commit);
 			drm_event_cancel_free(dev, &event->base);
 			crtc_state->event = NULL;
+		}
+		if (crtc_state->sde_retire_fence) {
+			dma_fence_put(crtc_state->sde_retire_fence);
+			crtc_state->sde_retire_fence = NULL;
 		}
 	}
 
