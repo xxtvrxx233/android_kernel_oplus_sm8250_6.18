@@ -225,6 +225,8 @@ reserved-memory {
 
 	display_panel: panel@0 {
 		compatible = "samsung,amb655x";
+		oplus,mdss-dsi-vendor-name = "SOFE03F";
+		oplus,mdss-dsi-manufacture = "samsung1024";
 		oplus,sdm-panel-name = "samsung amb655xl16 fhd cmd mode dsc panel";
 		oplus,sdm-bit-clk-rate = /bits/ 64 <1100000000>;
 		oplus,sdm-transfer-time-us = <12000>;

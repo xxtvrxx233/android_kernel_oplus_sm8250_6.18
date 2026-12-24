@@ -38,6 +38,9 @@ struct samsung_s6e3hc3 {
 	bool prepared;
 	bool hbm_active;
 	u16 last_bl;
+	const char *panel_version;
+	const char *panel_manufacture;
+	const char *panel_display_name;
 };
 
 /* Stock 20061 S6E3HC3 HBM DCS post-wait timings (us), live-tunable via sysfs */
@@ -193,7 +196,7 @@ static int s6e3hc3_ofp_set_brightness(void *priv, u32 val)
 	return ret < 0 ? ret : 0;
 }
 
-static const struct oplus_display_panel_desc s6e3hc3_oplus_desc = {
+static struct oplus_display_panel_desc s6e3hc3_oplus_desc = {
 	.version = "s6e3hc3",
 	.manufacture = "samsung",
 	.panel_name = "oplus20061_samsung_1440_3216_dsc_cmd_dvt_id07",
@@ -602,6 +605,15 @@ static int samsung_s6e3hc3_probe(struct mipi_dsi_device *dsi)
 
 	ctx->dsi = dsi;
 	ctx->last_bl = 1024;
+	of_property_read_string(dev->of_node, "oplus,mdss-dsi-vendor-name",
+				&ctx->panel_version);
+	of_property_read_string(dev->of_node, "oplus,mdss-dsi-manufacture",
+				&ctx->panel_manufacture);
+	of_property_read_string(dev->of_node, "oplus,sdm-panel-name",
+				&ctx->panel_display_name);
+	s6e3hc3_oplus_desc.version = ctx->panel_version ?: s6e3hc3_oplus_desc.version;
+	s6e3hc3_oplus_desc.manufacture = ctx->panel_manufacture ?: s6e3hc3_oplus_desc.manufacture;
+	s6e3hc3_oplus_desc.panel_name = ctx->panel_display_name ?: s6e3hc3_oplus_desc.panel_name;
 	mutex_init(&ctx->lock);
 	mipi_dsi_set_drvdata(dsi, ctx);
 	oplus_display_register_panel(&s6e3hc3_oplus_desc, ctx);

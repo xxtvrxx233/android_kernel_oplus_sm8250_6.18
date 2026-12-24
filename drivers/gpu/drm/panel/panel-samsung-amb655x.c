@@ -37,6 +37,9 @@ struct samsung_amb655x {
 	bool prepared;
 	bool hbm_active;
 	u16 last_bl;
+	const char *panel_version;
+	const char *panel_manufacture;
+	const char *panel_display_name;
 };
 
 static unsigned int hbm_on_delay_us = 18000;
@@ -182,7 +185,7 @@ static int amb655x_ofp_set_refresh_rate(void *priv, int vrefresh)
 	return dsi_ctx.accum_err;
 }
 
-static const struct oplus_display_panel_desc amb655x_oplus_desc = {
+static struct oplus_display_panel_desc amb655x_oplus_desc = {
 	.version = "amb655x", .manufacture = "samsung",
 	.panel_name = "oplus20828samsung_amb655x_1080_2400_cmd",
 	.max_brightness = 2047, .bpp = 8, .dsc_enabled = 1, .fps = 120,
@@ -634,6 +637,15 @@ static int samsung_amb655x_probe(struct mipi_dsi_device *dsi)
 
 	ctx->dsi = dsi;
 	ctx->last_bl = 2047;
+	of_property_read_string(dev->of_node, "oplus,mdss-dsi-vendor-name",
+				&ctx->panel_version);
+	of_property_read_string(dev->of_node, "oplus,mdss-dsi-manufacture",
+				&ctx->panel_manufacture);
+	of_property_read_string(dev->of_node, "oplus,sdm-panel-name",
+				&ctx->panel_display_name);
+	amb655x_oplus_desc.version = ctx->panel_version ?: amb655x_oplus_desc.version;
+	amb655x_oplus_desc.manufacture = ctx->panel_manufacture ?: amb655x_oplus_desc.manufacture;
+	amb655x_oplus_desc.panel_name = ctx->panel_display_name ?: amb655x_oplus_desc.panel_name;
 	mutex_init(&ctx->lock);
 	mipi_dsi_set_drvdata(dsi, ctx);
 	oplus_display_register_panel(&amb655x_oplus_desc, ctx);
