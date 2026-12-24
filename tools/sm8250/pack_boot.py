@@ -11,7 +11,8 @@ HEADER_V2_SIZE = struct.calcsize(HEADER_V2_FMT)
 DEFAULT_CMDLINE = (
     "androidboot.hardware=qcom androidboot.memcg=1 "
     "androidboot.usbcontroller=a600000.dwc3 "
-    "clk_ignore_unused pd_ignore_unused bootconfig"
+    "androidboot.vbmeta.device_state=unlocked androidboot.sm8250_kernel=6.18 "
+    "bootconfig"
 )
 DEFAULT_BOOTCONFIG = """\
 kernel.firmware_class.path = "/vendor/firmware,/vendor/firmware_mnt/image,/odm/firmware"
