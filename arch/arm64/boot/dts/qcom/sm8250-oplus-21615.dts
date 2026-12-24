@@ -384,6 +384,43 @@ reserved-memory {
 };
 
 
+&i2c13 {
+	clock-frequency = <400000>;
+	status = "okay";
+
+	touchscreen@48 {
+		compatible = "sec,s6sy792";
+		reg = <0x48>;
+		interrupt-parent = <&tlmm>;
+		interrupts = <39 IRQ_TYPE_LEVEL_LOW>;
+		reset-gpios = <&tlmm 38 GPIO_ACTIVE_LOW>;
+		vdd-supply = <&vreg_l11c_3p3>;
+		vio-supply = <&vreg_l1c_1p8>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&rivena_ts_int_pins &rivena_ts_reset_pins>;
+		touchscreen-size-x = <8640>;
+		touchscreen-size-y = <19200>;
+		status = "okay";
+	};
+};
+
+&tlmm {
+	rivena_ts_int_pins: rivena-ts-int-state {
+		pins = "gpio39";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+		input-enable;
+	};
+
+	rivena_ts_reset_pins: rivena-ts-reset-state {
+		pins = "gpio38";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+};
+
 #include "sm8250-oplus-21615-camera.dtsi"
 
 /* rivena 的 TFA98xx 左右声道顺序与公共默认值相反。 */
