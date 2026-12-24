@@ -308,6 +308,119 @@ static const struct sm8250_sensor_info findx3_20061_board = {
 	},
 };
 
+/* Project 21615 (Realme GT Master Explorer / rivena) stock 4.19 DTS. */
+static const struct sm8250_sensor_info rivena_21615_board = {
+	.sensor[0] = {
+		.id = 0, /* OPLUS_ACCEL */
+		.hw[0] = {
+			.name = 0x10, /* LSM6DSO */
+			.bus = SSC_USE_REGISTRY,
+			.direction = 5,
+			.irq = SSC_USE_REGISTRY,
+		},
+		.hw[1] = {
+			.name = 0x08, /* BMI260 */
+			.bus = SSC_USE_REGISTRY,
+			.direction = 5,
+			.irq = SSC_USE_REGISTRY,
+		},
+	},
+	.sensor[2] = {
+		.id = 2, /* OPLUS_MAG */
+		.hw[0] = {
+			.name = 1, /* AKM0991X */
+			.bus = SSC_USE_REGISTRY,
+			.direction = 4,
+			.irq = SSC_USE_REGISTRY,
+			.parameter = {
+				10000, 0, 0, 0, 0, 0,
+				0, 0, 10000, 0, 0, 0,
+				0, 0, 0, 0, 10000, 0,
+			},
+		},
+		.hw[1] = {
+			.name = 2, /* MMC5603 */
+			.bus = SSC_USE_REGISTRY,
+			.direction = 4,
+			.irq = SSC_USE_REGISTRY,
+			.parameter = {
+				9863, 0, 769, 0, 261, 0,
+				769, 0, 9801, 0, 152, 1,
+				261, 0, 152, 1, 10420, 0,
+			},
+		},
+	},
+	.sensor[3] = {
+		.id = 3, /* OPLUS_LIGHT: under-display TCS3701 */
+		.hw[0] = {
+			.name = 2, /* TCS3701 */
+			.bus = 5,
+			.direction = SSC_USE_REGISTRY,
+			.irq = 129,
+			.feature = {
+				2,    /* als-type = under screen */
+				1,    /* is-unit-device */
+				1,    /* is-als-dri */
+				132,  /* als-factor */
+				0,    /* is_als_initialed */
+				10,   /* als_buffer_length */
+				549,  /* normalization_value */
+			},
+		},
+	},
+	.sensor[4] = {
+		.id = 4, /* OPLUS_PROXIMITY: TCS3701 */
+		.hw[0] = {
+			.name = 2,
+			.bus = 5,
+			.direction = SSC_USE_REGISTRY,
+			.irq = 129,
+			.feature = {
+				1,    /* ps-type */
+				300,  /* low_step */
+				400,  /* high_step */
+				400,  /* low_limit */
+				600,  /* high_limit */
+				100,  /* dirty_low_step */
+				150,  /* dirty_high_step */
+				1020, /* ps_dirty_limit */
+				500,  /* ps_ir_limit */
+			},
+		},
+	},
+	.sensor[7] = {
+		.id = 7, /* OPLUS_CCT_REAR */
+		.hw[0] = {
+			.name = 1, /* TCS3408 */
+			.bus = 4,
+			.direction = SSC_USE_REGISTRY,
+			.irq = SSC_USE_REGISTRY,
+			.feature = {
+				0, /* decoupled-driver */
+				7, /* publish ALS, RGB, flicker */
+				0, /* is-ch-dri */
+				25, /* timer-size */
+				2, /* fac-cali-sensor */
+				3, /* para-matrix */
+			},
+		},
+	},
+	.algorithm[0] = {
+		.id = 0, /* OPLUS_PICKUP_DETECT */
+		.feature = { 1 },
+	},
+	.algorithm[1] = {
+		.id = 1, /* OPLUS_LUX_AOD */
+		.parameter = { 12, 50, 1 },
+	},
+	.algorithm[3] = {
+		.id = 3, /* OPLUS_FP_DISPLAY */
+	},
+	.algorithm[4] = {
+		.id = 4, /* OPLUS_FREE_FALL */
+	},
+};
+
 struct sm8250_ssc_ctx {
 	struct regulator *vdd;
 	struct regulator *vddio;
@@ -323,6 +436,7 @@ struct sm8250_ssc_board_entry {
 static const struct sm8250_ssc_board_entry sm8250_ssc_boards[] = {
 	{ .project_id = 19805, .info = &kebab_19805_board },
 	{ .project_id = 20061, .info = &findx3_20061_board },
+	{ .project_id = 21615, .info = &rivena_21615_board },
 };
 
 static const struct sm8250_sensor_info *sm8250_ssc_lookup_board(struct device *dev, u32 *out_proj)
