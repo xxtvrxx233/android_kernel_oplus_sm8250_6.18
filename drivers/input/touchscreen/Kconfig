@@ -534,6 +534,19 @@ config TOUCHSCREEN_IPROC
 	  To compile this driver as a module, choose M here: the
 	  module will be called bcm_iproc_tsc.
 
+config TOUCHSCREEN_SAMSUNG_S6SY792
+	tristate "Samsung S6SY792 on-cell touchscreen (Oplus SM8250)"
+	depends on I2C && OF && GPIOLIB && REGULATOR
+	select INPUT_MT
+	help
+	  Say Y here if you have an Oplus SM8250 phone with the Samsung
+	  S6SY792 on-cell touchscreen (Realme GT Master Explorer).
+
+	  If unsure, say N.
+
+	  To compile this driver as module, choose M here: the
+	  module will be called samsung-s6sy792.
+
 config TOUCHSCREEN_S6SY761
 	tristate "Samsung S6SY761 Touchscreen driver"
 	depends on I2C
