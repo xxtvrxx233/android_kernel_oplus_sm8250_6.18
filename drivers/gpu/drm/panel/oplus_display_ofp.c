@@ -668,14 +668,30 @@ static long oplus_disp_ioctl(struct file *filp, unsigned int cmd, unsigned long 
 	}
 }
 
+/* Panel identity from DT, set by panel drivers before register_panel. */
+static const char *oplus_panel_version;
+static const char *oplus_panel_manufacture;
+
+void oplus_display_set_panel_identity(const char *version, const char *manufacture)
+{
+	WRITE_ONCE(oplus_panel_version, version);
+	WRITE_ONCE(oplus_panel_manufacture, manufacture);
+}
+EXPORT_SYMBOL_GPL(oplus_display_set_panel_identity);
+
 static int oplus_devinfo_lcd_show(struct seq_file *s, void *data)
 {
 	const struct oplus_display_panel_desc *desc = READ_ONCE(g_panel_desc);
+	const char *version = READ_ONCE(oplus_panel_version);
+	const char *manufacture = READ_ONCE(oplus_panel_manufacture);
 
-	if (desc && desc->version)
-		seq_printf(s, "Device version:\t\t%s\n", desc->version);
-	if (desc && desc->manufacture)
-		seq_printf(s, "Device manufacture:\t\t%s\n", desc->manufacture);
+	/* DT overrides win; descriptor defaults are the fallback. */
+	if (version || (desc && desc->version))
+		seq_printf(s, "Device version:\t\t%s\n",
+			   version ?: desc->version);
+	if (manufacture || (desc && desc->manufacture))
+		seq_printf(s, "Device manufacture:\t\t%s\n",
+			   manufacture ?: desc->manufacture);
 	return 0;
 }
 
@@ -771,6 +787,21 @@ int oplus_display_set_refresh_rate(int vrefresh)
 	return ret;
 }
 EXPORT_SYMBOL_GPL(oplus_display_set_refresh_rate);
+
+int oplus_display_get_dsc_slice(const struct drm_display_mode *mode,
+				u16 *slice_width, u16 *slice_height)
+{
+	const struct oplus_display_panel_desc *desc = READ_ONCE(g_panel_desc);
+	void *priv = READ_ONCE(g_panel_priv);
+
+	if (!mode || !slice_width || !slice_height)
+		return -EINVAL;
+	if (!desc || !desc->get_dsc_slice)
+		return -EOPNOTSUPP;
+
+	return desc->get_dsc_slice(priv, mode, slice_width, slice_height);
+}
+EXPORT_SYMBOL_GPL(oplus_display_get_dsc_slice);
 
 MODULE_DESCRIPTION("Shared OPLUS /dev/oplus_display and OFP HW dim-layer bridge");
 MODULE_LICENSE("GPL");

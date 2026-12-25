@@ -264,8 +264,13 @@
 		oplus,mdss-dsi-vendor-name = "S6E3HC3";
 		oplus,mdss-dsi-manufacture = "samsung1024";
 		oplus,sdm-panel-name = "samsung S6E3HC3 dsc cmd mode panel";
-		oplus,sdm-bit-clk-rate = /bits/ 64 <1372000000>;
+		oplus,sdm-bit-clk-rate = /bits/ 64 <825600000>;
 		oplus,sdm-transfer-time-us = <7700>;
+		oplus,sdm-refresh-rates = <120 60>;
+		oplus,sdm-modes = <1080 2412 120 825600 7700>,
+				  <1080 2412 60 825600 7700>,
+				  <1440 3216 120 1372000 7700>,
+				  <1440 3216 60 1372000 7700>;
 		reg = <0>;
 
 		vddio-supply = <&vreg_l14a_1p8>;
@@ -317,7 +322,8 @@
 
 	touchscreen@4b {
 		compatible = "synaptics,s3908";
-		oplus,fod-area = <500 940 2320 2760>;
+		oplus,display-coords = <1440 3216>;
+		oplus,fod-area = <520 920 2744 3144>;
 		reg = <0x4b>;
 		interrupt-parent = <&tlmm>;
 		interrupts = <39 IRQ_TYPE_LEVEL_LOW>;

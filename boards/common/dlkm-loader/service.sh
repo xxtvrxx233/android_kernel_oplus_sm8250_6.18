@@ -38,11 +38,18 @@ for svc in vendor.sensors vendor.sensors-hal-2-0-multihal; do
   fi
 done
 
-RP=""
-for p in /system/bin/resetprop /data/adb/ksu/bin/resetprop; do
-  [ -x "$p" ] && RP="$p" && break
-done
-if [ -n "$RP" ] && grep -q "androidboot.verifiedbootstate=orange" /proc/cmdline 2>/dev/null; then
+# Optional KSU-only fallback if another KSU module spoofed vbmeta.device_state
+# to locked before fps_hal finished Goodix calibration; core kernel CONFIG_CMDLINE
+# already provides androidboot.vbmeta.device_state=unlocked natively.
+RP="/data/adb/ksu/bin/resetprop"
+if [ -x "$RP" ] && grep -q "androidboot.verifiedbootstate=orange" /proc/cmdline 2>/dev/null; then
+  bc_wait=0
+  while [ "$bc_wait" -lt 30 ]; do
+    [ "$(getprop sys.boot_completed)" = "1" ] && break
+    bc_wait=$((bc_wait + 1))
+    sleep 1
+  done
+  sleep 2
   if [ "$(getprop vendor.fingerprint.cali)" != "1" ]; then
     orig_vs="$(getprop ro.boot.vbmeta.device_state)"
     "$RP" ro.boot.vbmeta.device_state unlocked 2>/dev/null || true
@@ -56,5 +63,6 @@ if [ -n "$RP" ] && grep -q "androidboot.verifiedbootstate=orange" /proc/cmdline 
       sleep 1
     done
     [ -n "$orig_vs" ] && "$RP" ro.boot.vbmeta.device_state "$orig_vs" 2>/dev/null || true
+    log -t "$LOGTAG" "fp cali bootstrap done: cali=$(getprop vendor.fingerprint.cali) vbmeta=$(getprop ro.boot.vbmeta.device_state)"
   fi
 fi
