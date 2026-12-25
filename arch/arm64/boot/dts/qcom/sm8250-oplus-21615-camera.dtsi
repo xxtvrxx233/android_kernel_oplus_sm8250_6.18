@@ -221,6 +221,7 @@
 	eeprom_rear: qcom,eeprom@0 {
 		cell-index = <0>;
 		compatible = "qcom,eeprom";
+		power-domains = <&camcc TITAN_TOP_GDSC>;
 		csiphy-sd-index = <2>;
 		sensor-position-roll = <90>;
 		sensor-position-pitch = <0>;
@@ -262,6 +263,7 @@
 	eeprom_rear_aux: qcom,eeprom@1 {
 		cell-index = <1>;
 		compatible = "qcom,eeprom";
+		power-domains = <&camcc TITAN_TOP_GDSC>;
 		csiphy-sd-index = <0>;
 		sensor-position-roll = <90>;
 		sensor-position-pitch = <0>;
@@ -302,6 +304,7 @@
 	qcom,cam-sensor@0 {
 		cell-index = <0>;
 		compatible = "qcom,cam-sensor";
+		power-domains = <&camcc TITAN_TOP_GDSC>;
 		csiphy-sd-index = <2>;
 		sensor-position-roll = <90>;
 		sensor-position-pitch = <0>;
@@ -347,6 +350,7 @@
 	qcom,cam-sensor@1 {
 		cell-index = <1>;
 		compatible = "qcom,cam-sensor";
+		power-domains = <&camcc TITAN_TOP_GDSC>;
 		csiphy-sd-index = <0>;
 		sensor-position-roll = <90>;
 		sensor-position-pitch = <0>;
@@ -403,6 +407,7 @@
 	eeprom_front: qcom,eeprom@2 {
 		cell-index = <2>;
 		compatible = "qcom,eeprom";
+		power-domains = <&camcc TITAN_TOP_GDSC>;
 		csiphy-sd-index = <4>;
 		sensor-position-roll = <270>;
 		sensor-position-pitch = <0>;
@@ -414,8 +419,8 @@
 			"cam_clk";
 		rgltr-cntrl-support;
 		pwm-switch;
-		rgltr-min-voltage = <1800000 2900000 1100000 0>;
-		rgltr-max-voltage = <1800000 2900000 1100000 0>;
+		rgltr-min-voltage = <1800000 2896000 1100000 0>;
+		rgltr-max-voltage = <1800000 2896000 1100000 0>;
 		rgltr-load-current = <0 80000 105000 0>;
 		gpio-no-mux = <0>;
 		pinctrl-names = "cam_default", "cam_suspend";
@@ -443,6 +448,7 @@
 	eeprom_tele: qcom,eeprom@3 {
 		cell-index = <3>;
 		compatible = "qcom,eeprom";
+		power-domains = <&camcc TITAN_TOP_GDSC>;
 		csiphy-sd-index = <1>;
 		sensor-position-roll = <270>;
 		sensor-position-pitch = <0>;
@@ -483,6 +489,7 @@
     eeprom_mono: qcom,eeprom@4 {
 		cell-index = <4>;
 		compatible = "qcom,eeprom";
+		power-domains = <&camcc TITAN_TOP_GDSC>;
 		csiphy-sd-index = <3>;
 		sensor-position-roll = <270>;
 		sensor-position-pitch = <0>;
@@ -522,6 +529,7 @@
 	qcom,cam-sensor@2 {
 		cell-index = <2>;
 		compatible = "qcom,cam-sensor";
+		power-domains = <&camcc TITAN_TOP_GDSC>;
 		csiphy-sd-index = <4>;
 		sensor-position-roll = <270>;
 		sensor-position-pitch = <0>;
@@ -534,8 +542,8 @@
 			"cam_clk";
 		rgltr-cntrl-support;
 		pwm-switch;
-		rgltr-min-voltage = <1800000 2900000 1100000 0>;
-		rgltr-max-voltage = <1800000 2900000 1100000 0>;
+		rgltr-min-voltage = <1800000 2896000 1100000 0>;
+		rgltr-max-voltage = <1800000 2896000 1100000 0>;
 		rgltr-load-current = <0 80000 105000 0>;
 		gpio-no-mux = <0>;
 		pinctrl-names = "cam_default", "cam_suspend";
@@ -563,6 +571,7 @@
 	qcom,cam-sensor@3 {
 		cell-index = <3>;
 		compatible = "qcom,cam-sensor";
+		power-domains = <&camcc TITAN_TOP_GDSC>;
 		csiphy-sd-index = <1>;
 		eeprom-src = <&eeprom_tele>;
 		actuator-src = <&actuator_rear_aux1>;
@@ -606,6 +615,7 @@
     qcom,cam-sensor@4 {
 		cell-index = <4>;
 		compatible = "qcom,cam-sensor";
+		power-domains = <&camcc TITAN_TOP_GDSC>;
 		csiphy-sd-index = <3>;
 		eeprom-src = <&eeprom_mono>;
 		led-flash-src = <&led_flash_rear_macro>;
