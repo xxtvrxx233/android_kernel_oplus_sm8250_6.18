@@ -27,6 +27,12 @@ kernel.printk.devkmsg = "on"
 kernel.panic = "5"
 """
 
+TARGETS_WITH_VENDOR_DLKM = {"rivena"}
+VENDOR_DLKM_FSTAB_ENTRIES = (
+    "vendor_dlkm                                             /vendor_dlkm           ext4    ro,barrier=1,discard                                 wait,logical,first_stage_mount\n",
+    "vendor_dlkm                                             /vendor_dlkm           erofs   ro                                                   wait,logical,first_stage_mount\n",
+)
+
 
 def page_align(n, ps):
     return ((n + ps - 1) // ps) * ps
@@ -54,7 +60,30 @@ def unpack_boot_v2(path: Path):
             "ramdisk": ramdisk, "dtb": dtb}
 
 
-def rebuild_ramdisk(stock_ramdisk: bytes, ksu_init=None, ksu_ko=None, bootconfig=DEFAULT_BOOTCONFIG) -> bytes:
+def patch_ramdisk_fstab(rd: Path) -> None:
+    fstab = rd / "fstab.qcom"
+    if not fstab.is_file():
+        raise RuntimeError("ramdisk fstab.qcom not found")
+    lines = fstab.read_text(encoding="utf-8").splitlines(keepends=True)
+    for line in lines:
+        fields = line.split()
+        if fields and not fields[0].startswith("#") and fields[0] == "vendor_dlkm":
+            return
+    insert_at = None
+    for idx, line in enumerate(lines):
+        fields = line.split()
+        if (len(fields) >= 3 and not fields[0].startswith("#") and
+                fields[0] == "vendor" and fields[1] == "/vendor" and fields[2] == "erofs"):
+            insert_at = idx + 1
+            break
+    if insert_at is None:
+        raise RuntimeError("ramdisk fstab.qcom: vendor erofs entry not found")
+    lines[insert_at:insert_at] = list(VENDOR_DLKM_FSTAB_ENTRIES)
+    fstab.write_text("".join(lines), encoding="utf-8")
+
+
+def rebuild_ramdisk(stock_ramdisk: bytes, ksu_init=None, ksu_ko=None, bootconfig=DEFAULT_BOOTCONFIG,
+                    patch_vendor_dlkm_fstab=False) -> bytes:
     idx = stock_ramdisk.rfind(b"#BOOTCONFIG\n")
     raw_gz = stock_ramdisk
     if idx != -1 and idx >= 8:
@@ -74,6 +103,8 @@ def rebuild_ramdisk(stock_ramdisk: bytes, ksu_init=None, ksu_ko=None, bootconfig
         p1.wait()
         if p2.returncode != 0:
             raise RuntimeError("failed to extract stock ramdisk cpio")
+        if patch_vendor_dlkm_fstab:
+            patch_ramdisk_fstab(rd)
         mod_dir = rd / "lib" / "modules"
         if mod_dir.exists():
             shutil.rmtree(mod_dir)
@@ -133,7 +164,9 @@ def main():
         p.error("--ksu-init and --ksu-ko must be provided together")
     meta = unpack_boot_v2(args.stock_boot)
     out_img = pack_boot_v2(meta, args.kernel_image.read_bytes(),
-                           rebuild_ramdisk(meta["ramdisk"], args.ksu_init, args.ksu_ko), args.cmdline)
+                           rebuild_ramdisk(meta["ramdisk"], args.ksu_init, args.ksu_ko,
+                                           patch_vendor_dlkm_fstab=args.target in TARGETS_WITH_VENDOR_DLKM),
+                           args.cmdline)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_bytes(out_img)
     print(f"Packed Boot v2 ({args.target}): {args.out} ({len(out_img)} B, sha256={hashlib.sha256(out_img).hexdigest()})")
