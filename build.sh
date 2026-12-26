@@ -28,7 +28,8 @@ Commands:
 
 Environment overrides:
   OPLUS_TARGET, BUILD_MODE (fast|release), KERNEL_OUT, KDIR, MODULES_OUT,
-  JOBS, CLANG_PATH, RUST_BIN_DIR, BINDGEN, LIBCLANG_PATH
+  JOBS, CLANG_PATH, RUST_BIN_DIR, BINDGEN, LIBCLANG_PATH,
+  EXTRA_CONFIG_FRAGMENT (optional extra Kconfig fragment merged after base fragments)
 USAGE
 }
 
@@ -49,13 +50,16 @@ setup_toolchain() {
       exit 2
     }
   done
+  local cc_tool="${CC:-clang}"
+  local hostcc_tool="${HOSTCC:-clang}"
+  local hostcxx_tool="${HOSTCXX:-clang++}"
   MAKE_ARGS=(
     -C "$ROOT_DIR"
     O="$KERNEL_OUT"
     ARCH=arm64
     LLVM=1
     LLVM_IAS=1
-    CC=clang
+    CC="$cc_tool"
     LD=ld.lld
     AR=llvm-ar
     NM=llvm-nm
@@ -63,8 +67,8 @@ setup_toolchain() {
     OBJDUMP=llvm-objdump
     READELF=llvm-readelf
     STRIP=llvm-strip
-    HOSTCC=clang
-    HOSTCXX=clang++
+    HOSTCC="$hostcc_tool"
+    HOSTCXX="$hostcxx_tool"
     HOSTLD=ld.lld
     -j"$JOBS"
   )
@@ -127,6 +131,13 @@ configure_kernel() {
   elif [[ "$BUILD_MODE" != "release" ]]; then
     echo "error: unsupported BUILD_MODE='$BUILD_MODE' (use fast or release)" >&2
     exit 2
+  fi
+  if [[ -n "${EXTRA_CONFIG_FRAGMENT:-}" ]]; then
+    [[ -f "$EXTRA_CONFIG_FRAGMENT" ]] || {
+      echo "error: EXTRA_CONFIG_FRAGMENT not found: $EXTRA_CONFIG_FRAGMENT" >&2
+      exit 2
+    }
+    frags+=("$EXTRA_CONFIG_FRAGMENT")
   fi
   KCONFIG_CONFIG="$KERNEL_OUT/.config" \
     "$ROOT_DIR/scripts/kconfig/merge_config.sh" -m -O "$KERNEL_OUT" \
