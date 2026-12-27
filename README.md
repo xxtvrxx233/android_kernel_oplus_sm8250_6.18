@@ -70,15 +70,21 @@ flashing a small EROFS image instead of repacking and flashing the whole
 
 - Create the logical partition in fastbootd with a zero placeholder size
   (`fastboot create-logical-partition vendor_dlkm 0`); `fastboot flash` resizes
-  it to fit the image. TWRP's `recovery.fstab` does not need an entry for
-  fastbootd to create or flash it.
-- The image is an EROFS filesystem carrying
+  it to fit the image.
+- The image is an LZ4HC-compressed EROFS filesystem built by
+  `./build.sh pack-vendor-dlkm`, carrying
   `/lib/modules/6.18/{camera.ko,msm-vidc.ko,modules.dep,modules.load}`, with
   `u:object_r:vendor_file:s0` SELinux xattrs baked into every inode.
-- Both the boot ramdisk `fstab.qcom` and `/vendor/etc/fstab.qcom` mount it with
-  `wait,logical,first_stage_mount` (ext4 and erofs entries). `slotselect` is
-  omitted because the device is A-only, and no `avb=` is used because
-  `vbmeta_vendor` has no `vendor_dlkm` hashtree descriptor.
+- All three fstabs need a `vendor_dlkm` entry: the boot ramdisk `fstab.qcom`
+  and `/vendor/etc/fstab.qcom` mount it with `wait,logical,first_stage_mount`
+  (ext4 and erofs entries), and TWRP's `recovery.fstab` must list it too.
+  TWRP's fastbootd shares TWRP's partition/fstab setup, so omitting the entry
+  makes `fastboot flash` fail with `Could not open partition` /
+  `No such file or directory` even when `getvar is-logical:vendor_dlkm`
+  reports `yes`. (Pure AOSP fastbootd maps logical partitions directly from
+  `super` LP metadata and does not consult `recovery.fstab`.)
+  `slotselect` is omitted because the device is A-only, and no `avb=` is used
+  because `vbmeta_vendor` has no `vendor_dlkm` hashtree descriptor.
 - `tools/sm8250/pack_boot.py` injects the `vendor_dlkm` entries into the
   stock-donor ramdisk for `--target rivena` only; other targets keep the stock
   fstab untouched.
@@ -87,9 +93,14 @@ flashing a small EROFS image instead of repacking and flashing the whole
   no-op.
 
 ```bash
+# Build the EROFS image from freshly built modules
+OPLUS_TARGET=rivena ./build.sh pack-vendor-dlkm \
+  --module-dir out/modules/rivena \
+  --out out/images/vendor_dlkm.img
+
 # Refresh only the 6.18 modules (no vendor repack needed)
 adb reboot fastboot
-fastboot flash vendor_dlkm out/images/vendor_dlkm-rivena-6.18.img
+fastboot flash vendor_dlkm out/images/vendor_dlkm.img
 ```
 
 ## CI
