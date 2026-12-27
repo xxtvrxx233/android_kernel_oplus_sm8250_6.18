@@ -53,11 +53,53 @@ ColorOS vendor compatibility:
 |---|---|---|---|---|---|---|
 | `kebab` | OnePlus 8T (`KB2000`) | `19805` | A/B | `kernel_log` | `sm8250-oplus-19805.dts` | Primary bring-up verified (`Enforcing`: 5G SDX55M/Voice, Spectra Camera + CVP/SYNX, Display/FP, Audio/Haptics, Wi-Fi 6/P2P, Charging) |
 | `findx3` | OPPO Find X3 (`PEDM00`) | `20061` | A-only | `oplusreserve5` | `sm8250-oplus-20061.dts` | Multi-DTB + S6E3HC3 + SSC + AW8697 + SDX55M + CVP + Camera DTSI wired (awaiting live test) |
+| `rivena` | Realme GT Master Explorer (`RMX3366`) | `21615` | A-only | `oplusreserve5` | `sm8250-oplus-21615.dts` | Live 6.18 release verified (AMB655X Samsung panel, S6SY792 touch, Goodix OFP, PM8008, SDX55M, `vendor_dlkm` out-of-tree modules) |
 
 Additional SM8250 family projects registered in `tools/sm8250/target_profiles.json`:
 `19811` (OnePlus 8 Pro), `19821` (OnePlus 8), `19855` (OnePlus 8 TMO),
-`20809` (OnePlus 8T TMO), `20828` (OnePlus 9R), `21615` (Realme GT Master
-Explorer), and `21619` (Realme GT Neo 2).
+`20809` (OnePlus 8T TMO), `20828` (OnePlus 9R), and `21619` (Realme GT Neo 2).
+
+## rivena: `vendor_dlkm` Out-of-Tree Module Partition
+
+`rivena` (RMX3366 / `21615`) is A-only with a dynamic `super` partition whose
+stock layout has no `vendor_dlkm`. A dedicated `vendor_dlkm` logical partition
+was added inside `super` exclusively for the Linux 6.18 out-of-tree modules
+(`camera.ko` and `msm-vidc.ko`), so updating those modules only requires
+flashing a small EROFS image instead of repacking and flashing the whole
+`vendor` partition:
+
+- Create the logical partition in fastbootd with a zero placeholder size
+  (`fastboot create-logical-partition vendor_dlkm 0`); `fastboot flash` resizes
+  it to fit the image. TWRP's `recovery.fstab` does not need an entry for
+  fastbootd to create or flash it.
+- The image is an EROFS filesystem carrying
+  `/lib/modules/6.18/{camera.ko,msm-vidc.ko,modules.dep,modules.load}`, with
+  `u:object_r:vendor_file:s0` SELinux xattrs baked into every inode.
+- Both the boot ramdisk `fstab.qcom` and `/vendor/etc/fstab.qcom` mount it with
+  `wait,logical,first_stage_mount` (ext4 and erofs entries). `slotselect` is
+  omitted because the device is A-only, and no `avb=` is used because
+  `vbmeta_vendor` has no `vendor_dlkm` hashtree descriptor.
+- `tools/sm8250/pack_boot.py` injects the `vendor_dlkm` entries into the
+  stock-donor ramdisk for `--target rivena` only; other targets keep the stock
+  fstab untouched.
+- `/vendor/bin/vendor_modprobe.sh` reads `moddir` from
+  `/vendor_dlkm/lib/modules/6.18` and stays gated on `6.18.*` so 4.19 is a
+  no-op.
+
+```bash
+# Refresh only the 6.18 modules (no vendor repack needed)
+adb reboot fastboot
+fastboot flash vendor_dlkm out/images/vendor_dlkm-rivena-6.18.img
+```
+
+## CI
+
+GitHub Actions provides two release-mode workflows for `rivena`:
+`build.yml` (non-KSU) and `build_ksu.yml` (BakaSU `setup.sh` +
+`CONFIG_KSU=y` + `CONFIG_KSU_TRACEPOINT_HOOK=y`). Both use `ci/build_ci.sh` /
+`ci/build_ksu_ci.sh` with ccache, build the multi-DTB `Image` and the two
+out-of-tree modules, pack a Boot v2 image from the stock boot donor, and
+upload the boot image, `Image`, both `.ko` files, and `build.log`.
 
 ## Subsystem Status
 
