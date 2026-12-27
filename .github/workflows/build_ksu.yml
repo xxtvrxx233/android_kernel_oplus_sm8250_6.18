@@ -29,6 +29,7 @@ jobs:
             bc bison flex libssl-dev \
             libelf-dev libdw-dev libbpf-dev zlib1g-dev \
             cpio python3 rsync wget git zip curl ccache \
+            erofs-utils \
             llvm lld clang libclang-dev cmake build-essential
           # Pin Rust 1.95.0: newer stable rustc rejects the kernel's
           # -Zdebug-info-for-profiling flag (renamed in newer rustc).
@@ -68,12 +69,26 @@ jobs:
           chmod +x ./ci/build_ksu_ci.sh
           ./ci/build_ksu_ci.sh
 
-      - name: Upload artifacts
+      - name: Upload boot image
         uses: actions/upload-artifact@v7
         with:
-          name: rivena-6.18-ksu
-          path: dist/
-          compression-level: 9
+          name: boot_rivena_6.18_ksu
+          path: dist/boot_rivena_6.18_ksu.img
+          archive: false
+
+      - name: Upload vendor_dlkm image
+        uses: actions/upload-artifact@v7
+        with:
+          name: vendor_dlkm
+          path: dist/vendor_dlkm.img
+          archive: false
+
+      - name: Upload output_ori archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: output_ori
+          path: dist/output_ori.zip
+          archive: false
 
       - name: Upload failure build log
         if: failure() && hashFiles('build.log') != ''

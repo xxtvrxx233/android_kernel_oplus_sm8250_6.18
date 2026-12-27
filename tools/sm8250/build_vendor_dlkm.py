@@ -52,8 +52,8 @@ def main() -> None:
     p.add_argument("--target", required=True)
     p.add_argument("--module-dir", required=True, type=Path)
     p.add_argument("--out", required=True, type=Path)
-    p.add_argument("--compressor", default="lz4hc,level=9",
-                   help="mkfs.erofs compressor spec (default: lz4hc,level=9)")
+    p.add_argument("--compressor", default="lz4hc,9",
+                   help="mkfs.erofs compressor spec (default: lz4hc,9)")
     args = p.parse_args()
 
     mkfs = shutil.which("mkfs.erofs")
