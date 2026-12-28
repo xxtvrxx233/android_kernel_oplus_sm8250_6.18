@@ -113,6 +113,7 @@ struct oplus_display_panel_desc {
 	int (*set_refresh_rate)(void *priv, int vrefresh);
 	int (*get_dsc_slice)(void *priv, const struct drm_display_mode *mode,
 			     u16 *slice_width, u16 *slice_height);
+	int (*set_seed)(void *priv, u32 val);
 	int (*post_first_frame)(void *priv);
 };
 

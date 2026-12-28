@@ -450,6 +450,28 @@ static ssize_t notify_fppress_show(struct kobject *kobj, struct kobj_attribute *
 	return sysfs_emit(buf, "%u\n", READ_ONCE(oplus_ui_ready_sent) ? 1 : 0);
 }
 
+/*
+ * Forward a color seed request to the panel.  Oplus userspace encodes the
+ * vivid/colorful/cinema modes as 100 + seed index (e.g. vivid = 102); the
+ * panel driver maps that to its calibration command and returns the stored
+ * seed index so sysfs/ioctl readback matches the downstream kernel.
+ */
+static void oplus_display_apply_seed(unsigned int val)
+{
+	const struct oplus_display_panel_desc *desc = READ_ONCE(g_panel_desc);
+	void *priv = READ_ONCE(g_panel_priv);
+	int ret;
+
+	if (desc && desc->set_seed) {
+		ret = desc->set_seed(priv, val);
+		if (ret >= 0) {
+			WRITE_ONCE(oplus_seed_mode, (unsigned int)ret);
+			return;
+		}
+	}
+	WRITE_ONCE(oplus_seed_mode, val);
+}
+
 #define OPLUS_DISP_U32_ATTR(_name, _var) \
 static ssize_t _name##_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf) \
 { return sysfs_emit(buf, "%u\n", READ_ONCE(_var)); } \
@@ -507,7 +529,25 @@ static struct kobj_attribute oplus_attr_panel_pwr = __ATTR(panel_pwr, 0444, pane
 static struct kobj_attribute oplus_attr_esd_status = __ATTR(esd_status, 0444, esd_status_show, NULL);
 
 OPLUS_DISP_U32_ATTR(dimlayer_bl_en, oplus_dimlayer_bl_en);
-OPLUS_DISP_U32_ATTR(seed, oplus_seed_mode);
+
+static ssize_t seed_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%u\n", READ_ONCE(oplus_seed_mode));
+}
+
+static ssize_t seed_store(struct kobject *kobj, struct kobj_attribute *attr,
+			  const char *buf, size_t count)
+{
+	unsigned int val;
+
+	if (kstrtouint(buf, 10, &val))
+		return -EINVAL;
+	oplus_display_apply_seed(val);
+	return count;
+}
+
+static struct kobj_attribute oplus_attr_seed = __ATTR(seed, 0664, seed_show, seed_store);
+
 OPLUS_DISP_U32_ATTR(aod_light_mode_set, oplus_aod_light_mode);
 OPLUS_DISP_U32_ATTR(shutdownflag, oplus_shutdownflag);
 
@@ -549,7 +589,8 @@ static long oplus_disp_ioctl(struct file *filp, unsigned int cmd, unsigned long 
 	switch (nr) {
 	case 0x03:
 		if (copy_from_user(&val, argp, sizeof(val))) return -EFAULT;
-		WRITE_ONCE(oplus_seed_mode, val); return 0;
+		oplus_display_apply_seed(val);
+		return 0;
 	case 0x04:
 		val = READ_ONCE(oplus_seed_mode);
 		return copy_to_user(argp, &val, sizeof(val)) ? -EFAULT : 0;

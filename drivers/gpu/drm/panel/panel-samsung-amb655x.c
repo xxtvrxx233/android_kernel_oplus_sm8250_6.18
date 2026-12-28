@@ -27,6 +27,19 @@
 
 #define AMB655X_UNCOMPRESSED_DIAG 0
 
+enum amb655x_seed_cmd {
+	AMB655X_SEED_ADOBE = 0,
+	AMB655X_SEED_SRGB,
+	AMB655X_SEED_P3,
+	AMB655X_SEED_OFF,
+	AMB655X_SEED_CMD_COUNT,
+};
+
+struct amb655x_seed_stream {
+	u8 *data;
+	size_t len;
+};
+
 struct samsung_amb655x {
 	struct drm_panel panel;
 	struct mipi_dsi_device *dsi;
@@ -44,6 +57,9 @@ struct samsung_amb655x {
 	const char *panel_version;
 	const char *panel_manufacture;
 	const char *panel_display_name;
+	struct amb655x_seed_stream seed_cmds[AMB655X_SEED_CMD_COUNT];
+	bool has_seed;
+	int seed_mode;
 };
 
 #define AMB655X_DEFAULT_BRIGHTNESS	360	/* Stock 19805 dtbo 0x168 */
@@ -127,6 +143,65 @@ static bool amb655x_ofp_is_hbm_active(void *priv)
 	return ctx ? READ_ONCE(ctx->hbm_active) : false;
 }
 
+/*
+ * Color calibration "seed" (panel CRC) command stream.  DT properties hold a
+ * packed sequence of DCS writes, each prefixed with its payload length:
+ * <len><dcs bytes...>.  Sent in HS mode like the downstream seed commands.
+ */
+static int samsung_amb655x_send_seed_locked(struct samsung_amb655x *ctx)
+{
+	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
+	const struct amb655x_seed_stream *cmd;
+	const u8 *p, *end;
+	int mode = ctx->seed_mode;
+
+	if (!ctx->has_seed || mode < 0)
+		return 0;
+
+	if (mode < AMB655X_SEED_ADOBE || mode > AMB655X_SEED_P3 ||
+	    !ctx->seed_cmds[mode].len)
+		cmd = &ctx->seed_cmds[AMB655X_SEED_OFF];
+	else
+		cmd = &ctx->seed_cmds[mode];
+	if (!cmd->len)
+		return 0;
+
+	dev_info(&ctx->dsi->dev, "color seed mode %d\n", mode);
+	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+	p = cmd->data;
+	end = p + cmd->len;
+	while (p < end) {
+		u8 chunk = *p++;
+
+		mipi_dsi_dcs_write_buffer_multi(&dsi_ctx, p, chunk);
+		p += chunk;
+	}
+	return dsi_ctx.accum_err;
+}
+
+static int amb655x_ofp_set_seed(void *priv, u32 val)
+{
+	struct samsung_amb655x *ctx = priv;
+	int mode, ret = 0;
+
+	if (!ctx)
+		return -ENODEV;
+	if (!ctx->has_seed)
+		return -EOPNOTSUPP;
+
+	/* Oplus HAL encodes vivid/colorful/cinema as 100 + seed index. */
+	mode = (val >= 100) ? (int)(val - 100) : (int)val;
+	mutex_lock(&ctx->lock);
+	ctx->seed_mode = mode;
+	if (ctx->prepared && !READ_ONCE(ctx->need_display_on))
+		ret = samsung_amb655x_send_seed_locked(ctx);
+	mutex_unlock(&ctx->lock);
+	if (ret < 0)
+		dev_err(&ctx->dsi->dev, "failed to apply color seed mode %d: %d\n",
+			mode, ret);
+	return mode;
+}
+
 static int amb655x_ofp_set_hbm(void *priv, bool enable)
 {
 	struct samsung_amb655x *ctx = priv;
@@ -163,6 +238,8 @@ static int samsung_amb655x_send_display_on_locked(struct samsung_amb655x *ctx)
 	if (!dsi_ctx.accum_err) {
 		WRITE_ONCE(ctx->need_display_on, false);
 		dev_info_once(&dsi->dev, "handoff: post_on display on, brightness=%u\n", br);
+		if (ctx->seed_mode >= 0)
+			samsung_amb655x_send_seed_locked(ctx);
 	}
 	return dsi_ctx.accum_err;
 }
@@ -248,6 +325,7 @@ static const struct oplus_display_panel_desc amb655x_oplus_desc = {
 	.get_brightness = amb655x_ofp_get_brightness,
 	.set_brightness = amb655x_ofp_set_brightness,
 	.set_refresh_rate = amb655x_ofp_set_refresh_rate,
+	.set_seed = amb655x_ofp_set_seed,
 	.post_first_frame = amb655x_ofp_post_first_frame,
 };
 
@@ -444,7 +522,7 @@ skip_dsc:
 	mipi_dsi_dcs_write_seq_multi(&ctx, 0xf0, 0x5a, 0x5a);
 	mipi_dsi_dcs_write_seq_multi(&ctx, MIPI_DCS_WRITE_POWER_SAVE, 0x00);
 	mipi_dsi_dcs_write_seq_multi(&ctx, 0xf0, 0xa5, 0xa5);
-	mipi_dsi_dcs_write_seq_multi(&ctx, MIPI_DCS_WRITE_CONTROL_DISPLAY, 0x20);
+	mipi_dsi_dcs_write_seq_multi(&ctx, MIPI_DCS_WRITE_CONTROL_DISPLAY, 0x28);
 	if (amb655x->panel.backlight)
 		WRITE_ONCE(amb655x->last_bl, backlight_get_brightness(amb655x->panel.backlight));
 	mipi_dsi_msleep(&ctx, 110);
@@ -523,6 +601,8 @@ static int samsung_amb655x_prepare(struct drm_panel *panel)
 			ctx->hbm_active = false;
 			WRITE_ONCE(ctx->need_display_on, false);
 			ctx->first_frame_done = true;
+			if (ctx->seed_mode >= 0)
+				samsung_amb655x_send_seed_locked(ctx);
 			dev_info(dev, "handoff: seamless cont_splash adopted (1080x2400@%d)\n",
 				 vrefresh);
 			mutex_unlock(&ctx->lock);
@@ -702,6 +782,55 @@ samsung_amb655x_create_backlight(struct samsung_amb655x *ctx)
 					      &samsung_amb655x_bl_ops, &props);
 }
 
+static const char * const amb655x_seed_props[AMB655X_SEED_CMD_COUNT] = {
+	[AMB655X_SEED_ADOBE] = "oplus,seed-0-command",
+	[AMB655X_SEED_SRGB] = "oplus,seed-1-command",
+	[AMB655X_SEED_P3] = "oplus,seed-2-command",
+	[AMB655X_SEED_OFF] = "oplus,seed-off-command",
+};
+
+static int samsung_amb655x_parse_seed(struct device *dev,
+				      struct samsung_amb655x *ctx)
+{
+	int i;
+
+	ctx->seed_mode = -1;
+	for (i = 0; i < AMB655X_SEED_CMD_COUNT; i++) {
+		const u8 *prop, *p, *end;
+		int len;
+
+		prop = of_get_property(dev->of_node, amb655x_seed_props[i], &len);
+		if (!prop || len <= 0)
+			continue;
+		p = prop;
+		end = p + len;
+		while (p < end) {
+			u8 chunk = *p++;
+
+			if (!chunk || chunk > end - p) {
+				dev_err(dev, "%s: malformed seed command stream\n",
+					amb655x_seed_props[i]);
+				return -EINVAL;
+			}
+			p += chunk;
+		}
+		ctx->seed_cmds[i].data = devm_kmemdup(dev, prop, len, GFP_KERNEL);
+		if (!ctx->seed_cmds[i].data)
+			return -ENOMEM;
+		ctx->seed_cmds[i].len = len;
+	}
+	ctx->has_seed = ctx->seed_cmds[AMB655X_SEED_ADOBE].len ||
+			ctx->seed_cmds[AMB655X_SEED_SRGB].len ||
+			ctx->seed_cmds[AMB655X_SEED_P3].len;
+	if (ctx->has_seed)
+		dev_info(dev, "color seed commands: adobe=%zu srgb=%zu p3=%zu off=%zu\n",
+			 ctx->seed_cmds[AMB655X_SEED_ADOBE].len,
+			 ctx->seed_cmds[AMB655X_SEED_SRGB].len,
+			 ctx->seed_cmds[AMB655X_SEED_P3].len,
+			 ctx->seed_cmds[AMB655X_SEED_OFF].len);
+	return 0;
+}
+
 static int samsung_amb655x_probe(struct mipi_dsi_device *dsi)
 {
 	struct device *dev = &dsi->dev;
@@ -752,6 +881,9 @@ static int samsung_amb655x_probe(struct mipi_dsi_device *dsi)
 				&ctx->panel_manufacture);
 	of_property_read_string(dev->of_node, "oplus,sdm-panel-name",
 				&ctx->panel_display_name);
+	ret = samsung_amb655x_parse_seed(dev, ctx);
+	if (ret)
+		return dev_err_probe(dev, ret, "Failed to parse color seed commands\n");
 	oplus_display_set_panel_identity(ctx->panel_version, ctx->panel_manufacture);
 	mutex_init(&ctx->lock);
 	mipi_dsi_set_drvdata(dsi, ctx);
