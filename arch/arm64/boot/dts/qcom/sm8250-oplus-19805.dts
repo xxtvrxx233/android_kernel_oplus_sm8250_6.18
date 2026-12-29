@@ -230,6 +230,9 @@
 		oplus,mdss-dsi-vendor-name = "AMB655X";
 		oplus,mdss-dsi-manufacture = "samsung1024";
 		oplus,sdm-panel-name = "samsung amb655x fhd cmd mode dsc dsi panel";
+		pxlw,soft-iris-enable;
+		oplus,color_vivid_status;
+		oplus,color_srgb_status;
 		oplus,sdm-bit-clk-rate = /bits/ 64 <1100000000>;
 		oplus,sdm-transfer-time-us = <12000>;
 		oplus,sdm-refresh-rates = <120 60>;

@@ -126,6 +126,13 @@ static int samsung_amb655x_set_hbm_locked(struct samsung_amb655x *ctx, bool enab
 	return dsi_ctx.accum_err;
 }
 
+static struct device_node *amb655x_ofp_get_of_node(void *priv)
+{
+	struct samsung_amb655x *ctx = priv;
+
+	return (ctx && ctx->dsi) ? ctx->dsi->dev.of_node : NULL;
+}
+
 static struct drm_connector *amb655x_ofp_get_connector(void *priv)
 {
 	struct samsung_amb655x *ctx = priv;
@@ -186,6 +193,43 @@ static int samsung_amb655x_send_seed_locked(struct samsung_amb655x *ctx)
 	return dsi_ctx.accum_err;
 }
 
+static int amb655x_send_default_seed_locked(struct samsung_amb655x *ctx,
+					    u32 mode)
+{
+	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
+
+	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+	switch (mode) {
+	case 101:
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0x5a, 0x5a);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb0, 0x01);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xc2, 0x27);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0xa5, 0xa5);
+		break;
+	case 102:
+	case 100:
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0x5a, 0x5a);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb0, 0x01);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xc2, 0x07);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0xa5, 0xa5);
+		break;
+	case 0:
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x81, 0x90);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0x5a, 0x5a);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb0, 0x01);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb1,
+					     0xa8, 0x0d, 0x04, 0x35, 0xd2, 0x12, 0x0b,
+					     0x00, 0xb3, 0x46, 0xea, 0xd2, 0xc7, 0x0e,
+					     0xc3, 0xe5, 0xec, 0x17, 0xff, 0xff, 0xff);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb1, 0x00);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0xa5, 0xa5);
+		break;
+	default:
+		break;
+	}
+	return dsi_ctx.accum_err;
+}
+
 static int amb655x_ofp_set_seed(void *priv, u32 val)
 {
 	struct samsung_amb655x *ctx = priv;
@@ -193,20 +237,33 @@ static int amb655x_ofp_set_seed(void *priv, u32 val)
 
 	if (!ctx)
 		return -ENODEV;
-	if (!ctx->has_seed)
-		return -EOPNOTSUPP;
 
-	/* Oplus HAL encodes vivid/colorful/cinema as 100 + seed index. */
-	mode = (val >= 100) ? (int)(val - 100) : (int)val;
+	if (ctx->has_seed) {
+		/* Oplus HAL encodes vivid/colorful/cinema as 100 + seed index. */
+		mode = (val >= 100) ? (int)(val - 100) : (int)val;
+		mutex_lock(&ctx->lock);
+		ctx->seed_mode = mode;
+		if (ctx->prepared && !ctx->hbm_active &&
+		    !READ_ONCE(ctx->need_display_on))
+			ret = samsung_amb655x_send_seed_locked(ctx);
+		mutex_unlock(&ctx->lock);
+		if (ret < 0)
+			dev_err(&ctx->dsi->dev,
+				"failed to apply color seed mode %d: %d\n",
+				mode, ret);
+		return mode;
+	}
+
 	mutex_lock(&ctx->lock);
-	ctx->seed_mode = mode;
-	if (ctx->prepared && !READ_ONCE(ctx->need_display_on))
-		ret = samsung_amb655x_send_seed_locked(ctx);
+	if (ctx->prepared && !ctx->hbm_active)
+		ret = amb655x_send_default_seed_locked(ctx, val);
 	mutex_unlock(&ctx->lock);
-	if (ret < 0)
-		dev_err(&ctx->dsi->dev, "failed to apply color seed mode %d: %d\n",
-			mode, ret);
-	return mode;
+	if (ret < 0) {
+		dev_err(&ctx->dsi->dev,
+			"failed to apply panel seed mode %u: %d\n", val, ret);
+		return ret;
+	}
+	return (int)val;
 }
 
 static int amb655x_ofp_set_hbm(void *priv, bool enable)
@@ -325,6 +382,7 @@ static const struct oplus_display_panel_desc amb655x_oplus_desc = {
 	.panel_name = "oplus20828samsung_amb655x_1080_2400_cmd",
 	.max_brightness = 2047, .bpp = 8, .dsc_enabled = 1, .fps = 120,
 	.fod_lut = amb655x_fod_ba_lut, .fod_lut_len = ARRAY_SIZE(amb655x_fod_ba_lut),
+	.get_of_node = amb655x_ofp_get_of_node,
 	.get_connector = amb655x_ofp_get_connector,
 	.is_prepared = amb655x_ofp_is_prepared,
 	.is_hbm_active = amb655x_ofp_is_hbm_active,

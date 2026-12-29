@@ -12,6 +12,7 @@
 #include <linux/miscdevice.h>
 #include <linux/proc_fs.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/mutex.h>
 #include <linux/seq_file.h>
 #include <linux/sm8250_oplus_ofp.h>
@@ -49,6 +50,7 @@ static unsigned int oplus_panel_alpha;
 static unsigned int oplus_dimlayer_bl_en;
 static unsigned int oplus_closebl_flag;
 static unsigned int oplus_seed_mode;
+static bool oplus_seed_set;
 static unsigned int oplus_aod_light_mode;
 static unsigned int oplus_shutdownflag;
 static unsigned int oplus_fp_type = 0x04;
@@ -90,6 +92,22 @@ static bool oplus_is_hbm_active(void)
 	if (!desc || !desc->is_hbm_active)
 		return false;
 	return desc->is_hbm_active(priv);
+}
+
+/*
+ * Re-send the last requested seed after HBM exit or post_first_frame.
+ * Caller must hold oplus_hbm_hw_lock.
+ */
+static void oplus_display_reapply_seed_locked(
+	const struct oplus_display_panel_desc *desc, void *priv)
+{
+	int ret;
+
+	if (!READ_ONCE(oplus_seed_set) || !desc || !desc->set_seed)
+		return;
+	ret = desc->set_seed(priv, READ_ONCE(oplus_seed_mode));
+	if (ret >= 0)
+		WRITE_ONCE(oplus_seed_mode, (u32)ret);
 }
 
 static unsigned int oplus_bl_to_alpha(unsigned int brightness)
@@ -306,6 +324,8 @@ static int oplus_ofp_commit_hbm(struct drm_crtc *crtc, bool want_hbm,
 			 */
 			if (!ret && desc->hbm_exit_wait_vblank)
 				oplus_wait_crtc_vblanks(crtc, 1);
+			if (!ret)
+				oplus_display_reapply_seed_locked(desc, priv);
 			pr_info("oplus_ofp: HBM_EXIT(sync) bl=%u dim=%d applied=%d fp=%d rc=%d dt=%lldus\n",
 				oplus_get_brightness(), want_dim, dim_applied,
 				READ_ONCE(oplus_fp_pressed), ret,
@@ -524,6 +544,8 @@ static int oplus_apply_ofp_state_locked(bool commit_planes)
 		if (desc->set_hbm) {
 			mutex_lock(&oplus_hbm_hw_lock);
 			hbm_ret = desc->set_hbm(priv, false);
+			if (!hbm_ret)
+				oplus_display_reapply_seed_locked(desc, priv);
 			mutex_unlock(&oplus_hbm_hw_lock);
 		}
 		if (!want_dim && cur_dim) {
@@ -729,28 +751,6 @@ static ssize_t notify_fppress_show(struct kobject *kobj, struct kobj_attribute *
 	return sysfs_emit(buf, "%u\n", READ_ONCE(oplus_ui_ready_sent) ? 1 : 0);
 }
 
-/*
- * Forward a color seed request to the panel.  Oplus userspace encodes the
- * vivid/colorful/cinema modes as 100 + seed index (e.g. vivid = 102); the
- * panel driver maps that to its calibration command and returns the stored
- * seed index so sysfs/ioctl readback matches the downstream kernel.
- */
-static void oplus_display_apply_seed(unsigned int val)
-{
-	const struct oplus_display_panel_desc *desc = READ_ONCE(g_panel_desc);
-	void *priv = READ_ONCE(g_panel_priv);
-	int ret;
-
-	if (desc && desc->set_seed) {
-		ret = desc->set_seed(priv, val);
-		if (ret >= 0) {
-			WRITE_ONCE(oplus_seed_mode, (unsigned int)ret);
-			return;
-		}
-	}
-	WRITE_ONCE(oplus_seed_mode, val);
-}
-
 #define OPLUS_DISP_U32_ATTR(_name, _var) \
 static ssize_t _name##_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf) \
 { return sysfs_emit(buf, "%u\n", READ_ONCE(_var)); } \
@@ -808,6 +808,38 @@ static struct kobj_attribute oplus_attr_panel_pwr = __ATTR(panel_pwr, 0444, pane
 static struct kobj_attribute oplus_attr_esd_status = __ATTR(esd_status, 0444, esd_status_show, NULL);
 
 OPLUS_DISP_U32_ATTR(dimlayer_bl_en, oplus_dimlayer_bl_en);
+/*
+ * Forward a color seed request to the panel.  Oplus userspace encodes the
+ * vivid/colorful/cinema modes as 100 + seed index (e.g. vivid = 102); panel
+ * drivers may map that to a calibration index and return it, so sysfs/ioctl
+ * readback matches the downstream kernel.  Panel callbacks return a negative
+ * error code on failure or a non-negative stored/readback seed value.
+ */
+static int oplus_display_apply_seed_mode(u32 val)
+{
+	const struct oplus_display_panel_desc *desc = READ_ONCE(g_panel_desc);
+	void *priv = READ_ONCE(g_panel_priv);
+	int ret = 0;
+
+	WRITE_ONCE(oplus_seed_set, true);
+	if (!desc || !desc->set_seed) {
+		WRITE_ONCE(oplus_seed_mode, val);
+		return 0;
+	}
+	mutex_lock(&oplus_hbm_hw_lock);
+	if ((!desc->is_prepared || desc->is_prepared(priv)) &&
+	    !oplus_is_hbm_active()) {
+		ret = desc->set_seed(priv, val);
+		if (ret >= 0)
+			WRITE_ONCE(oplus_seed_mode, (u32)ret);
+		else
+			WRITE_ONCE(oplus_seed_mode, val);
+	} else {
+		WRITE_ONCE(oplus_seed_mode, val);
+	}
+	mutex_unlock(&oplus_hbm_hw_lock);
+	return ret;
+}
 
 static ssize_t seed_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
@@ -821,12 +853,11 @@ static ssize_t seed_store(struct kobject *kobj, struct kobj_attribute *attr,
 
 	if (kstrtouint(buf, 10, &val))
 		return -EINVAL;
-	oplus_display_apply_seed(val);
+	oplus_display_apply_seed_mode(val);
 	return count;
 }
 
 static struct kobj_attribute oplus_attr_seed = __ATTR(seed, 0664, seed_show, seed_store);
-
 OPLUS_DISP_U32_ATTR(aod_light_mode_set, oplus_aod_light_mode);
 OPLUS_DISP_U32_ATTR(shutdownflag, oplus_shutdownflag);
 
@@ -849,6 +880,19 @@ struct oplus_panel_name_uapi {
 	char name[50];
 };
 
+struct oplus_softiris_color_uapi {
+	u32 color_vivid_status;
+	u32 color_srgb_status;
+	u32 color_softiris_status;
+	u32 color_dual_panel_status;
+	u32 color_dual_brightness_status;
+	u32 color_oplus_calibrate_status;
+	u32 color_samsung_status;
+	u32 color_loading_status;
+	u32 color_2nit_status;
+	u32 color_nature_profession_status;
+};
+
 static int oplus_disp_open(struct inode *inode, struct file *filp)
 {
 	return 0;
@@ -868,7 +912,7 @@ static long oplus_disp_ioctl(struct file *filp, unsigned int cmd, unsigned long 
 	switch (nr) {
 	case 0x03:
 		if (copy_from_user(&val, argp, sizeof(val))) return -EFAULT;
-		oplus_display_apply_seed(val);
+		oplus_display_apply_seed_mode(val);
 		return 0;
 	case 0x04:
 		val = READ_ONCE(oplus_seed_mode);
@@ -957,6 +1001,24 @@ static long oplus_disp_ioctl(struct file *filp, unsigned int cmd, unsigned long 
 		struct oplus_panel_name_uapi pname = {};
 		strscpy(pname.name, (desc && desc->panel_name) ? desc->panel_name : "unknown", sizeof(pname.name));
 		return copy_to_user(argp, &pname, sizeof(pname)) ? -EFAULT : 0;
+	}
+	case 0x53: {
+		struct oplus_softiris_color_uapi st = {};
+		struct device_node *np = (desc && desc->get_of_node) ?
+					 desc->get_of_node(priv) : NULL;
+		size_t out_sz = min_t(size_t, _IOC_SIZE(cmd), sizeof(st));
+
+		if (np) {
+			st.color_vivid_status =
+				of_property_read_bool(np, "oplus,color_vivid_status");
+			st.color_srgb_status =
+				of_property_read_bool(np, "oplus,color_srgb_status");
+			st.color_softiris_status =
+				of_property_read_bool(np, "oplus,color_softiris_status");
+		}
+		if (out_sz && copy_to_user(argp, &st, out_sz))
+			return -EFAULT;
+		return 0;
 	}
 	case 0x64:
 		if (copy_from_user(&val, argp, sizeof(val))) return -EFAULT;
@@ -1123,15 +1185,37 @@ int oplus_display_get_dsc_slice(const struct drm_display_mode *mode,
 }
 EXPORT_SYMBOL_GPL(oplus_display_get_dsc_slice);
 
+bool oplus_display_is_softiris_supported(void)
+{
+	const struct oplus_display_panel_desc *desc = READ_ONCE(g_panel_desc);
+	void *priv = READ_ONCE(g_panel_priv);
+	struct device_node *np;
+
+	if (!desc || !desc->get_of_node)
+		return false;
+	np = desc->get_of_node(priv);
+	return np && of_property_read_bool(np, "pxlw,soft-iris-enable");
+}
+EXPORT_SYMBOL_GPL(oplus_display_is_softiris_supported);
+
 int oplus_display_post_first_frame(void)
 {
 	const struct oplus_display_panel_desc *desc = READ_ONCE(g_panel_desc);
 	void *priv = READ_ONCE(g_panel_priv);
+	int ret;
 
 	if (!desc || !desc->post_first_frame)
 		return 0;
 
-	return desc->post_first_frame(priv);
+	ret = desc->post_first_frame(priv);
+	if (!ret) {
+		mutex_lock(&oplus_hbm_hw_lock);
+		if ((!desc->is_prepared || desc->is_prepared(priv)) &&
+		    !oplus_is_hbm_active())
+			oplus_display_reapply_seed_locked(desc, priv);
+		mutex_unlock(&oplus_hbm_hw_lock);
+	}
+	return ret;
 }
 EXPORT_SYMBOL_GPL(oplus_display_post_first_frame);
 
