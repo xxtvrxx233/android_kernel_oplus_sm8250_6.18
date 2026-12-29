@@ -50,6 +50,7 @@ struct mhi_net_stats {
 struct mhi_net_always_on_diag {
 	atomic64_t tx_submit_ok;
 	atomic64_t tx_submit_err;
+	atomic64_t tx_linearized;
 	atomic64_t tx_complete_ok;
 	atomic64_t tx_complete_err;
 	atomic64_t tx_enotconn_cnt;
@@ -289,8 +290,9 @@ static int mhi_net_xmit_trace_show(struct seq_file *s, void *unused)
 	spin_unlock_irq(&mhi_net_tx_trace_lock);
 
 	seq_printf(s,
-		   "trace_enqueue_seq=%llu trace_complete_seq=%llu nonlinear=%u gso=%u csum_partial=%u frag_list=%u\n",
-		   enq, comp, nonlinear, gso, csum, frag_list);
+		   "trace_enqueue_seq=%llu trace_complete_seq=%llu nonlinear=%u gso=%u csum_partial=%u frag_list=%u linearized=%lld\n",
+		   enq, comp, nonlinear, gso, csum, frag_list,
+		   mhi_netdev ? atomic64_read(&mhi_netdev->diag.tx_linearized) : 0LL);
 	seq_puts(s, "flags: bit0=nonlinear bit1=gso bit2=csum_partial bit3=frag_list\n");
 
 	first = enq > MHI_NET_TX_TRACE_ENTRIES ? enq - MHI_NET_TX_TRACE_ENTRIES + 1 : 1;
@@ -351,6 +353,7 @@ static int mhi_ndo_open(struct net_device *ndev)
 
 	if (!released) {
 		atomic_set(&mhi_netdev->tx_quiesced, 0);
+		/* Order tx_quiesced clear before starting TX queue */
 		smp_wmb();
 		netif_start_queue(ndev);
 	}
@@ -398,6 +401,17 @@ static netdev_tx_t mhi_ndo_xmit(struct sk_buff *skb, struct net_device *ndev)
 	}
 
 	mhi_net_record_tx_trace(skb);
+
+	if (unlikely(skb_is_nonlinear(skb))) {
+		atomic64_inc(&mhi_netdev->diag.tx_linearized);
+		if (skb_linearize(skb)) {
+			atomic64_inc(&mhi_netdev->diag.tx_submit_err);
+			net_err_ratelimited("%s: Failed to linearize TX skb (len=%u data_len=%u)\n",
+					    ndev->name, skb->len, skb->data_len);
+			dev_kfree_skb_any(skb);
+			goto exit_drop;
+		}
+	}
 
 	err = mhi_queue_skb(mdev, DMA_TO_DEVICE, skb, skb->len, MHI_EOT);
 	if (unlikely(err)) {
@@ -744,6 +758,7 @@ static void mhi_net_resume_queues(struct mhi_net_dev *mhi_netdev)
 	struct mhi_device *mdev = mhi_netdev->mdev;
 
 	atomic_set(&mhi_netdev->tx_quiesced, 0);
+	/* Order tx_quiesced clear before waking TX queue and RX refill */
 	smp_mb();
 
 	if (!netif_running(ndev))
@@ -777,6 +792,7 @@ static int mhi_net_pm_notifier(struct notifier_block *nb,
 			 * TREs while SDX55M transitions into M1/M2/M3.
 			 */
 			atomic_set(&mhi_netdev->tx_quiesced, 1);
+			/* Order tx_quiesced set before netif_tx_disable() drains xmit */
 			smp_mb();
 			netif_tx_disable(mhi_netdev->ndev);
 			cancel_delayed_work_sync(&mhi_netdev->rx_refill);
