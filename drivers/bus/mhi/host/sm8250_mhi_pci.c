@@ -25,6 +25,7 @@
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
 #include <linux/ratelimit.h>
+#include <linux/skbuff.h>
 #include <linux/spinlock.h>
 #include <linux/suspend.h>
 #include <linux/timer.h>
@@ -619,7 +620,7 @@ static const struct mhi_channel_config sdx55m_mhi_channels[] = {
 		.num_elements = 512, .local_elements = 0, .event_ring = 8,
 		.dir = DMA_FROM_DEVICE, .ee_mask = BIT(MHI_EE_AMSS), .pollcfg = 0,
 		.doorbell = MHI_DB_BRST_ENABLE, .lpm_notify = false, .offload_channel = false,
-		.doorbell_mode_switch = true, .auto_queue = false, .wake_capable = false,
+		.doorbell_mode_switch = false, .auto_queue = false, .wake_capable = false,
 		.type = 0,
 	},
 	{
@@ -1278,6 +1279,13 @@ static void mhi_pci_log_ip_hw0_ring_snap(struct mhi_controller *mhi_cntrl,
 	long er_ul_lrp = -1, er_ul_drp = -1, er_ul_wp = -1;
 	long er_dl_lrp = -1, er_dl_drp = -1, er_dl_wp = -1;
 	u64 ul_msi = 0, dl_msi = 0;
+	bool has_head = false;
+	size_t head_bi_len = 0, head_hdr_len = 0;
+	unsigned int head_skb_len = 0, head_data_len = 0, head_headlen = 0;
+	unsigned int head_gso_type = 0;
+	u8 head_ip_summed = 0, head_nr_frags = 0;
+	u8 head_hdr[48];
+	unsigned long flags;
 
 	if (!mhi_cntrl->mhi_chan || mhi_cntrl->max_chan <= 101)
 		return;
@@ -1323,6 +1331,34 @@ static void mhi_pci_log_ip_hw0_ring_snap(struct mhi_controller *mhi_cntrl,
 		}
 	}
 
+	write_lock_irqsave(&ch_ul->lock, flags);
+	if (ch_ul->ch_state == MHI_CH_STATE_ENABLED &&
+	    ch_ul->tre_ring.base && ch_ul->buf_ring.base &&
+	    ch_ul->tre_ring.rp != ch_ul->tre_ring.wp &&
+	    ch_ul->buf_ring.rp != ch_ul->buf_ring.wp) {
+		struct mhi_buf_info *bi = ch_ul->buf_ring.rp;
+		struct sk_buff *skb = (!bi->pre_mapped && bi->cb_buf) ?
+			(struct sk_buff *)bi->cb_buf : NULL;
+
+		has_head = true;
+		head_bi_len = bi->len;
+		head_hdr_len = min_t(size_t, sizeof(head_hdr), bi->len);
+		if (skb) {
+			head_skb_len = skb->len;
+			head_data_len = skb->data_len;
+			head_headlen = skb_headlen(skb);
+			head_ip_summed = skb->ip_summed;
+			head_nr_frags = skb_shinfo(skb)->nr_frags;
+			head_gso_type = skb_shinfo(skb)->gso_type;
+			head_hdr_len = min_t(size_t, head_hdr_len, head_headlen);
+		}
+		if (bi->v_addr && head_hdr_len)
+			memcpy(head_hdr, bi->v_addr, head_hdr_len);
+		else
+			head_hdr_len = 0;
+	}
+	write_unlock_irqrestore(&ch_ul->lock, flags);
+
 	mhi_pci_sum_ip_hw0_msi_irqs(mhi_cntrl, &ul_msi, &dl_msi);
 
 	dev_warn(dev,
@@ -1334,6 +1370,17 @@ static void mhi_pci_log_ip_hw0_ring_snap(struct mhi_controller *mhi_cntrl,
 		 dl_rp, dl_wp, dl_crp, dl_cwp,
 		 ch_ul->er_index, er_ul_lrp, er_ul_drp, er_ul_wp, ul_msi,
 		 ch_dl->er_index, er_dl_lrp, er_dl_drp, er_dl_wp, dl_msi);
+	if (has_head) {
+		dev_warn(dev,
+			 "%s: %s IP_HW0 head skb bi_len=%zu skb_len=%u data_len=%u headlen=%u ip_summed=%u nr_frags=%u gso=0x%x\n",
+			 MHI_PCI_BUILD_ID, tag, head_bi_len, head_skb_len,
+			 head_data_len, head_headlen, head_ip_summed,
+			 head_nr_frags, head_gso_type);
+		if (head_hdr_len)
+			dev_warn(dev, "%s: %s IP_HW0 head hdr(%zu): %*ph\n",
+				 MHI_PCI_BUILD_ID, tag, head_hdr_len,
+				 (int)head_hdr_len, head_hdr);
+	}
 }
 
 static void mhi_pci_deadman_reset_baseline(struct mhi_pci_device *mhi_pdev,
