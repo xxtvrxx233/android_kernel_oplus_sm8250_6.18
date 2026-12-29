@@ -231,6 +231,7 @@ reserved-memory {
 		oplus,sdm-bit-clk-rate = /bits/ 64 <1100000000>;
 		oplus,sdm-transfer-time-us = <12000>;
 		oplus,sdm-refresh-rates = <120 60>;
+		pxlw,soft-iris-enable;
 		/*
 		 * Panel color calibration seeds, raw DCS stream (<len><bytes>...):
 		 * 0 = Adobe, 1 = sRGB, 2 = P3 (vivid), off = calibration disabled.
