@@ -97,6 +97,7 @@ struct oplus_chg_telemetry {
 	int usb_vbus_mv;
 	int usb_ibus_ma;
 	int pc_port_online;
+	int pd_usb_icl_ma;
 };
 
 struct oplus_fastchg_state {
@@ -106,7 +107,14 @@ struct oplus_fastchg_state {
 	bool mmi_charging_enable;
 	int cool_down;
 	int normal_cool_down;
-	int chg_up_limit;
+	bool limit_enabled;
+	bool limit_force;
+	bool limit_cutoff;
+	int limit_soc;
+	int recharge_soc;
+	int limit_caller;
+	int limit_samples;
+	u64 limit_sample_ns;
 	int boot_completed;
 	int otg_switch;
 	bool otg_active;
@@ -145,12 +153,18 @@ extern bool oplus_enable_svooc;
 extern int oplus_svooc_max_lvl;
 
 /* Core telemetry & uevent helpers */
+void oplus_chg_eval_limit_locked(const struct oplus_chg_telemetry *t);
 int oplus_chg_read_telemetry(struct oplus_chg_telemetry *t);
 int oplus_chg_read_telemetry_ex(struct oplus_chg_telemetry *t, bool force_sync);
 void oplus_chg_notify_hal_uevent(void);
 void oplus_chg_notify_psy_changed(void);
 void oplus_chg_kick_monitor_now(void);
 void oplus_chg_sync_bms_state(void);
+
+/* PM8150B / TCPM / MP2650 PSY bridge helpers */
+bool oplus_psy_bridge_is_hw_present(void);
+void oplus_psy_bridge_kick_refresh(void);
+int oplus_psy_bridge_dump_summary(char *buf, size_t len);
 
 /* MP2650 API */
 int oplus_mp2650_init(void);

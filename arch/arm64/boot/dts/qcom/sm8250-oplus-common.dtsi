@@ -8,6 +8,7 @@
  */
 
 #include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interconnect/qcom,icc.h>
 #include <dt-bindings/input/linux-event-codes.h>
 #include <dt-bindings/regulator/qcom,rpmh-regulator.h>
 #include <dt-bindings/sound/qcom,q6afe.h>
@@ -1094,6 +1095,8 @@
 &pcie0_phy {
 	vdda-phy-supply = <&vreg_l5a_0p88>;
 	vdda-pll-supply = <&vreg_l9a_1p2>;
+	/* RC0 (QCA6390 Gen2) uses 19.2 MHz refgen (bi_tcxo_ao) to avoid holding gpll0/bi_tcxo */
+	assigned-clock-rates = <19200000>;
 	status = "okay";
 };
 
@@ -1283,6 +1286,7 @@
 };
 
 &uart6 {
+	/delete-property/ power-domains;
 	/delete-property/ interrupts;
 	interrupts-extended = <&intc GIC_SPI 607 IRQ_TYPE_LEVEL_HIGH>,
 			      <&tlmm 19 IRQ_TYPE_EDGE_FALLING>;
@@ -1419,8 +1423,7 @@
 		irq-gpios = <&tlmm 111 GPIO_ACTIVE_HIGH>;
 		interrupt-parent = <&tlmm>;
 		interrupts = <111 IRQ_TYPE_LEVEL_HIGH>;
-		clocks = <&rpmhcc RPMH_LN_BB_CLK2>;
-		clock-names = "ref_clk";
+		/* PM8150 LN_BB_CLK2 is hardware-gated via CLK_REQ (GPIO7); do not pin XO in sleep. */
 		pinctrl-names = "default", "sleep";
 		pinctrl-0 = <&nfc_int_active &nfc_enable_active &nfc_clk_req_active>;
 		pinctrl-1 = <&nfc_int_suspend &nfc_enable_suspend &nfc_clk_req_suspend>;
@@ -1646,6 +1649,156 @@
 		function = "gpio";
 		drive-strength = <8>;
 		bias-disable;
+	};
+};
+
+/*
+ * Disable TZ-owned QCE/cryptobam nodes (no HLOS qce driver enabled) so
+ * mc_virt, system_noc, and aggre2_noc reach fw_devlink sync_state and
+ * drop INT_MAX proxy bandwidth votes.
+ */
+&cryptobam {
+	status = "disabled";
+};
+
+&crypto {
+	status = "disabled";
+};
+
+/*
+ * Tag CPU-to-DDR interconnect paths as ACTIVE_ONLY so qcom-cpufreq-hw's
+ * peak bandwidth votes do not pin RPMh SLEEP set DDR/LLCC during s2idle.
+ */
+&cpu0 {
+	interconnects = <&gem_noc MASTER_AMPSS_M0 QCOM_ICC_TAG_ACTIVE_ONLY
+			 &mc_virt SLAVE_EBI_CH0 QCOM_ICC_TAG_ACTIVE_ONLY>,
+			<&epss_l3 MASTER_OSM_L3_APPS &epss_l3 SLAVE_OSM_L3>;
+};
+
+&cpu1 {
+	interconnects = <&gem_noc MASTER_AMPSS_M0 QCOM_ICC_TAG_ACTIVE_ONLY
+			 &mc_virt SLAVE_EBI_CH0 QCOM_ICC_TAG_ACTIVE_ONLY>,
+			<&epss_l3 MASTER_OSM_L3_APPS &epss_l3 SLAVE_OSM_L3>;
+};
+
+&cpu2 {
+	interconnects = <&gem_noc MASTER_AMPSS_M0 QCOM_ICC_TAG_ACTIVE_ONLY
+			 &mc_virt SLAVE_EBI_CH0 QCOM_ICC_TAG_ACTIVE_ONLY>,
+			<&epss_l3 MASTER_OSM_L3_APPS &epss_l3 SLAVE_OSM_L3>;
+};
+
+&cpu3 {
+	interconnects = <&gem_noc MASTER_AMPSS_M0 QCOM_ICC_TAG_ACTIVE_ONLY
+			 &mc_virt SLAVE_EBI_CH0 QCOM_ICC_TAG_ACTIVE_ONLY>,
+			<&epss_l3 MASTER_OSM_L3_APPS &epss_l3 SLAVE_OSM_L3>;
+};
+
+&cpu4 {
+	interconnects = <&gem_noc MASTER_AMPSS_M0 QCOM_ICC_TAG_ACTIVE_ONLY
+			 &mc_virt SLAVE_EBI_CH0 QCOM_ICC_TAG_ACTIVE_ONLY>,
+			<&epss_l3 MASTER_OSM_L3_APPS &epss_l3 SLAVE_OSM_L3>;
+};
+
+&cpu5 {
+	interconnects = <&gem_noc MASTER_AMPSS_M0 QCOM_ICC_TAG_ACTIVE_ONLY
+			 &mc_virt SLAVE_EBI_CH0 QCOM_ICC_TAG_ACTIVE_ONLY>,
+			<&epss_l3 MASTER_OSM_L3_APPS &epss_l3 SLAVE_OSM_L3>;
+};
+
+&cpu6 {
+	interconnects = <&gem_noc MASTER_AMPSS_M0 QCOM_ICC_TAG_ACTIVE_ONLY
+			 &mc_virt SLAVE_EBI_CH0 QCOM_ICC_TAG_ACTIVE_ONLY>,
+			<&epss_l3 MASTER_OSM_L3_APPS &epss_l3 SLAVE_OSM_L3>;
+};
+
+&cpu7 {
+	interconnects = <&gem_noc MASTER_AMPSS_M0 QCOM_ICC_TAG_ACTIVE_ONLY
+			 &mc_virt SLAVE_EBI_CH0 QCOM_ICC_TAG_ACTIVE_ONLY>,
+			<&epss_l3 MASTER_OSM_L3_APPS &epss_l3 SLAVE_OSM_L3>;
+};
+
+/*
+ * Notify SLPI of APSS s2idle suspend/resume via SMP2P sleepstate bit 12
+ * (matching stock SM8250 kona-smp2p.dtsi) so sensors enter low-power
+ * batching instead of waking APSS over GLINK during suspend.
+ */
+&{/smp2p-slpi} {
+	sleepstate_smp2p_out: sleepstate-out {
+		qcom,entry-name = "sleepstate";
+		#qcom,smem-state-cells = <1>;
+	};
+
+	sleepstate_smp2p_in: sleepstate-in {
+		qcom,entry-name = "sleepstate_see";
+		interrupt-controller;
+		#interrupt-cells = <2>;
+	};
+};
+
+&soc {
+	/*
+	 * Disable unused CoreSight AMBA primecell nodes on SM8250 so
+	 * amba_read_periphid() does not toggle AOSS QMP qdss clock 25x at boot
+	 * (matching working 5.15 DT where QDSS never votes on qmp_aop).
+	 */
+	stm@6002000 { status = "disabled"; };
+	tpda@6004000 { status = "disabled"; };
+	funnel@6005000 { status = "disabled"; };
+	funnel@6041000 { status = "disabled"; };
+	funnel@6042000 { status = "disabled"; };
+	funnel@6045000 { status = "disabled"; };
+	replicator@6046000 { status = "disabled"; };
+	etr@6048000 { status = "disabled"; };
+	tpdm@684c000 { status = "disabled"; };
+	funnel@6b04000 { status = "disabled"; };
+	etf@6b05000 { status = "disabled"; };
+	replicator@6b06000 { status = "disabled"; };
+	tpdm@6c08000 { status = "disabled"; };
+	funnel@6c0b000 { status = "disabled"; };
+	funnel@6c2d000 { status = "disabled"; };
+	etm@7040000 { status = "disabled"; };
+	etm@7140000 { status = "disabled"; };
+	etm@7240000 { status = "disabled"; };
+	etm@7340000 { status = "disabled"; };
+	etm@7440000 { status = "disabled"; };
+	etm@7540000 { status = "disabled"; };
+	etm@7640000 { status = "disabled"; };
+	etm@7740000 { status = "disabled"; };
+	funnel@7800000 { status = "disabled"; };
+	funnel@7810000 { status = "disabled"; };
+
+	smp2p_sleepstate: qcom,smp2p-sleepstate {
+		compatible = "qcom,smp2p-sleepstate";
+		qcom,smem-states = <&sleepstate_smp2p_out 0>;
+		interrupt-parent = <&sleepstate_smp2p_in>;
+		interrupts = <0 0>;
+		interrupt-names = "smp2p-sleepstate-in";
+	};
+
+	apss_master_stats: rpmh-master-stats@b221200 {
+		compatible = "qcom,sm8250-apss-master-stats";
+		reg = <0x0 0x0b221200 0x0 0x60>;
+	};
+
+	disp_rsc_diag: disp-rsc-diag@af20000 {
+		compatible = "qcom,sm8250-disp-rsc-diag";
+		reg = <0x0 0x0af20000 0x0 0x3c50>,
+		      <0x0 0x0af30000 0x0 0x3fd4>;
+		reg-names = "drv", "wrapper";
+		qcom,mdss = <&mdss>;
+		power-domains = <&dispcc MDSS_GDSC>,
+				<&rpmhpd RPMHPD_MMCX>;
+		power-domain-names = "mdss", "mmcx";
+		clocks = <&dispcc DISP_CC_MDSS_NON_GDSC_AHB_CLK>,
+			 <&dispcc DISP_CC_MDSS_RSCC_AHB_CLK>,
+			 <&dispcc DISP_CC_MDSS_RSCC_VSYNC_CLK>,
+			 <&dispcc DISP_CC_MDSS_AHB_CLK>,
+			 <&dispcc DISP_CC_MDSS_MDP_CLK>,
+			 <&gcc GCC_DISP_HF_AXI_CLK>,
+			 <&gcc GCC_DISP_SF_AXI_CLK>;
+		clock-names = "gdsc_clk", "iface_clk", "vsync_clk",
+			      "mdss_ahb", "mdss_mdp", "disp_hf_axi",
+			      "disp_sf_axi";
 	};
 };
 

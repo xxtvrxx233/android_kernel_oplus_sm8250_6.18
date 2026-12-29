@@ -9,6 +9,8 @@
 
 struct ath11k_wow {
 	u32 max_num_patterns;
+	bool hif_suspended;
+	bool wow_suspended;
 	struct completion wakeup_completed;
 	struct wiphy_wowlan_support wowlan_support;
 };

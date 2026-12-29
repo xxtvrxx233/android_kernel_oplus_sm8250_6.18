@@ -630,6 +630,8 @@ static void _dpu_crtc_blend_setup_mixer(struct drm_crtc *crtc,
 	bool bg_alpha_enable = false;
 	bool fp_pressed = false;
 	bool fod_dim_active = false;
+	bool fod_want_hbm = false;
+	bool fod_sync_hbm = false;
 	u32 fod_dim_alpha = 0;
 	enum dpu_stage dim_stage = DPU_STAGE_MAX;
 	enum dpu_stage max_stage = DPU_STAGE_BASE;
@@ -641,7 +643,12 @@ static void _dpu_crtc_blend_setup_mixer(struct drm_crtc *crtc,
 	memset(active_fetch, 0, sizeof(active_fetch));
 	memset(active_pipes, 0, sizeof(active_pipes));
 
-	sm8250_ofp_get_fod_dim(&fp_pressed, &fod_dim_active, &fod_dim_alpha);
+	sm8250_ofp_get_fod_state(&fp_pressed, &fod_dim_active, &fod_dim_alpha,
+				 &fod_want_hbm, &fod_sync_hbm);
+	cstate->fod_sync_hbm = fod_sync_hbm;
+	cstate->fod_want_hbm = fod_want_hbm;
+	cstate->fod_want_dim = fod_dim_active;
+	cstate->fod_dim_applied = false;
 
 	/*
 	 * Generic dim layers from the vendor SDM/DM (dim_layer_v1): all
@@ -680,8 +687,12 @@ static void _dpu_crtc_blend_setup_mixer(struct drm_crtc *crtc,
 		if (dim_stage == DPU_STAGE_MAX)
 			dim_stage = max_stage + 1;
 		if (max_stage + 1 > mixer[0].hw_lm->cap->sblk->maxblendstages ||
-		    dim_stage > mixer[0].hw_lm->cap->sblk->maxblendstages)
+		    dim_stage > mixer[0].hw_lm->cap->sblk->maxblendstages) {
+			pr_warn_ratelimited("dpu_crtc%d: FOD dim layer dropped (max_stage=%d dim_stage=%d limit=%u)\n",
+					    crtc->base.id, max_stage, dim_stage,
+					    mixer[0].hw_lm->cap->sblk->maxblendstages);
 			fod_dim_active = false;
+		}
 	}
 
 	drm_atomic_crtc_for_each_plane(plane, crtc) {
@@ -762,6 +773,7 @@ static void _dpu_crtc_blend_setup_mixer(struct drm_crtc *crtc,
 				.color_3 = fod_dim_alpha,
 			},
 		};
+		u32 programmed = 0;
 
 		for (lm_idx = 0; lm_idx < cstate->num_mixers; lm_idx++) {
 			const struct drm_rect *lm_roi = &cstate->lm_bounds[lm_idx];
@@ -776,7 +788,12 @@ static void _dpu_crtc_blend_setup_mixer(struct drm_crtc *crtc,
 			fod_dim_layer.rect.y2 = drm_rect_height(lm_roi);
 			hw_lm->ops.setup_dim_layer(hw_lm, &fod_dim_layer);
 			mixer[lm_idx].mixer_op_mode |= 1 << dim_stage;
+			programmed++;
 		}
+		cstate->fod_dim_applied = (programmed == cstate->num_mixers);
+		if (!cstate->fod_dim_applied)
+			pr_warn_ratelimited("dpu_crtc%d: FOD dim layer incomplete (%u/%u mixers)\n",
+					    crtc->base.id, programmed, cstate->num_mixers);
 	}
 
 	if (cstate->num_dim_layers) {
@@ -1356,6 +1373,7 @@ void dpu_crtc_commit_kickoff(struct drm_crtc *crtc)
 	struct dpu_kms *dpu_kms = _dpu_crtc_get_kms(crtc);
 	struct dpu_crtc_state *cstate = to_dpu_crtc_state(crtc->state);
 	bool sm8250_frame_armed = false;
+	bool wait_for_fod_dim = false;
 
 	/*
 	 * If no mixers has been allocated in dpu_crtc_atomic_check(),
@@ -1405,6 +1423,19 @@ void dpu_crtc_commit_kickoff(struct drm_crtc *crtc)
 			cstate->seamless_fps_switch = false;
 		}
 
+		if (cstate->fod_sync_hbm || cstate->fod_want_dim) {
+			int ret = sm8250_ofp_pre_kickoff_hbm(crtc,
+							     cstate->fod_want_hbm,
+							     cstate->fod_want_dim,
+							     cstate->fod_dim_applied);
+
+			if (ret == -EINPROGRESS)
+				wait_for_fod_dim = true;
+			else if (ret)
+				DPU_ERROR("crtc%d ofp pre-kickoff hbm(%d) failed: %d\n",
+					  crtc->base.id, cstate->fod_want_hbm, ret);
+		}
+
 		if (of_machine_is_compatible("qcom,sm8250")) {
 			struct dma_fence *stale_retire = NULL;
 			unsigned long rflags;
@@ -1431,6 +1462,25 @@ void dpu_crtc_commit_kickoff(struct drm_crtc *crtc)
 				crtc->state->encoder_mask) {
 			dpu_encoder_kickoff(encoder);
 			dpu_encoder_start_frame_done_timer(encoder);
+		}
+
+		if (wait_for_fod_dim) {
+			int ret = -ENODEV;
+
+			/* SM8250 command-mode commit_done waits for PP_TX_DONE
+			 * on the master. Keep the commit serialized until HBM
+			 * has been sent, so an undim cannot overtake this frame.
+			 */
+			drm_for_each_encoder_mask(encoder, crtc->dev,
+						  crtc->state->encoder_mask) {
+				ret = dpu_encoder_wait_for_commit_done(encoder);
+				if (ret)
+					break;
+			}
+			ret = sm8250_ofp_dim_tx_done(crtc, ret);
+			if (ret)
+				DPU_ERROR("crtc%d FOD dim transfer/HBM failed: %d\n",
+					  crtc->base.id, ret);
 		}
 	}
 
@@ -1478,6 +1528,10 @@ static struct drm_crtc_state *dpu_crtc_duplicate_state(struct drm_crtc *crtc)
 	}
 
 	cstate->seamless_fps_switch = false;
+	cstate->fod_sync_hbm = false;
+	cstate->fod_want_hbm = false;
+	cstate->fod_want_dim = false;
+	cstate->fod_dim_applied = false;
 
 	/* duplicate base helper */
 	__drm_atomic_helper_crtc_duplicate_state(crtc, &cstate->base);

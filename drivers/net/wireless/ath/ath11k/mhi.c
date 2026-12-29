@@ -283,8 +283,17 @@ static void ath11k_mhi_op_status_cb(struct mhi_controller *mhi_cntrl,
 		}
 
 		spin_lock_bh(&ab->base_lock);
-		if (!(test_bit(ATH11K_FLAG_UNREGISTERING, &ab->dev_flags)))
-			queue_work(ab->workqueue_aux, &ab->reset_work);
+		if (!test_bit(ATH11K_FLAG_UNREGISTERING, &ab->dev_flags) &&
+		    !READ_ONCE(ab->is_reset)) {
+			if (READ_ONCE(ab_pci->pm_suspending)) {
+				set_bit(ATH11K_FLAG_CRASH_FLUSH, &ab->dev_flags);
+				set_bit(ATH11K_FLAG_RECOVERY, &ab->dev_flags);
+				set_bit(ATH11K_FLAG_WOW_RESET_PENDING,
+					&ab->dev_flags);
+			} else {
+				queue_work(ab->workqueue_aux, &ab->reset_work);
+			}
+		}
 		spin_unlock_bh(&ab->base_lock);
 
 		break;
@@ -299,6 +308,13 @@ static int ath11k_mhi_op_read_reg(struct mhi_controller *mhi_cntrl,
 				  void __iomem *addr,
 				  u32 *out)
 {
+	struct ath11k_base *ab = dev_get_drvdata(mhi_cntrl->cntrl_dev);
+
+	guard(rcu)();
+	if (unlikely(ab && test_bit(ATH11K_FLAG_RC_SUSPENDED, &ab->dev_flags))) {
+		*out = 0xffffffffU;
+		return -EIO;
+	}
 	*out = readl(addr);
 
 	return 0;
@@ -308,6 +324,11 @@ static void ath11k_mhi_op_write_reg(struct mhi_controller *mhi_cntrl,
 				    void __iomem *addr,
 				    u32 val)
 {
+	struct ath11k_base *ab = dev_get_drvdata(mhi_cntrl->cntrl_dev);
+
+	guard(rcu)();
+	if (unlikely(ab && test_bit(ATH11K_FLAG_RC_SUSPENDED, &ab->dev_flags)))
+		return;
 	writel(val, addr);
 }
 
@@ -445,6 +466,8 @@ int ath11k_mhi_start(struct ath11k_pci *ab_pci)
 
 	ret = mhi_sync_power_up(ab_pci->mhi_ctrl);
 	if (ret) {
+		/* sync_power_up unwinds the controller, not the prepared context. */
+		mhi_unprepare_after_power_down(ab_pci->mhi_ctrl);
 		ath11k_warn(ab, "failed to power up mhi: %d", ret);
 		return ret;
 	}
@@ -498,7 +521,7 @@ int ath11k_mhi_resume(struct ath11k_pci *ab_pci)
 	return 0;
 }
 
-void ath11k_mhi_coredump(struct mhi_controller *mhi_ctrl, bool in_panic)
+int ath11k_mhi_coredump(struct mhi_controller *mhi_ctrl, bool in_panic)
 {
-	mhi_download_rddm_image(mhi_ctrl, in_panic);
+	return mhi_download_rddm_image(mhi_ctrl, in_panic);
 }

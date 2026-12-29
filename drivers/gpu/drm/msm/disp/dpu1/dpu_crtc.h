@@ -238,6 +238,11 @@ struct dpu_crtc_state {
 	u32 num_dim_layers;
 	struct dpu_hw_dim_layer dim_layer[DPU_MAX_DIM_LAYERS];
 	u64 dim_layer_usr_ptr;
+
+	bool fod_sync_hbm;
+	bool fod_want_hbm;
+	bool fod_want_dim;
+	bool fod_dim_applied;
 };
 
 #define to_dpu_crtc_state(x) \

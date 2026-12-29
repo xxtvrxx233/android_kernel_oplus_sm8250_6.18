@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Read-only BQ28Z610/BQ27541/ZY0603 external gauge bridge for SM8250 5.15
+ * BQ28Z610/BQ27541/ZY0603 external gauge bridge for SM8250 5.15
  * SMB5 consumer and SuperVOOC/VOOC fast-charge coordination.
  *
  * Implements zero-blocking allow_reading cache gating (matching stock OPLUS
@@ -22,6 +22,7 @@
 #include <linux/power_supply.h>
 #include <linux/regmap.h>
 #include <linux/slab.h>
+#include <linux/soc/qcom/smem.h>
 #include <linux/types.h>
 #include <linux/workqueue.h>
 
@@ -37,6 +38,7 @@
 #define BQ_REG_TTE			0x16
 #define BQ_REG_TTF			0x18
 #define BQ_REG_CC			0x2a
+#define BQ_REG_SOH			0x2e
 #define BQ_REG_SOC			0x2c
 
 #define BQ28Z610_MAC_CELL_EN_ADDR	0x3e
@@ -85,6 +87,8 @@ struct oplus_bms_dev {
 	int voltage_uv;
 	int temp_decic;
 	int rm_uah;
+	unsigned long next_soh;
+	int cells;
 	int fcc_uah;
 	int cycles;
 	int ttf_s;
@@ -94,6 +98,7 @@ struct oplus_bms_dev {
 };
 
 static struct oplus_bms_dev *g_oplus_bms;
+static atomic_t g_bms_sv_active = ATOMIC_INIT(0);
 static atomic_t g_bms_allow_reading = ATOMIC_INIT(1);
 
 #define OPLUS_BMS_CHAN(_idx, _name, _type) \
@@ -152,6 +157,80 @@ static int bq_read_block(struct oplus_bms_dev *chip, u8 reg, u8 *buf, size_t len
 
 	rc = i2c_transfer(client->adapter, msgs, 2);
 	return (rc == 2) ? 0 : (rc < 0 ? rc : -EIO);
+}
+
+/* XBL SMEM item 418 starts with key 0 and key 1 records. */
+struct bq_auth_record {
+	__le32 result;
+	u8 challenge[20];
+	u8 expected[20];
+};
+
+static int bq_check_response(struct oplus_bms_dev *chip, const struct bq_auth_record *rec)
+{
+	u8 reply[sizeof(rec->expected)];
+	u8 checksum = 0xff;
+	int i, rc;
+
+	if (!memchr_inv(rec->challenge, 0, sizeof(rec->challenge)) ||
+	    !memchr_inv(rec->expected, 0, sizeof(rec->expected)) ||
+	    !memchr_inv(rec->expected, 0xff, sizeof(rec->expected)))
+		return -ENODATA;
+
+	for (i = 0; i < sizeof(rec->challenge); i++)
+		checksum -= rec->challenge[i];
+
+	rc = i2c_smbus_write_byte_data(chip->client, 0x3f, 0);
+	if (rc)
+		return rc;
+	rc = i2c_smbus_write_i2c_block_data(chip->client, 0x40,
+					   sizeof(rec->challenge), rec->challenge);
+	if (rc)
+		return rc;
+	msleep(5);
+	rc = i2c_smbus_write_byte_data(chip->client, 0x54, checksum);
+	if (rc)
+		return rc;
+	msleep(10);
+	rc = bq_read_block(chip, 0x40, reply, sizeof(reply));
+	if (rc)
+		return rc;
+	if (!memcmp(reply, rec->challenge, sizeof(reply)) ||
+	    !memchr_inv(reply, 0, sizeof(reply)) || !memchr_inv(reply, 0xff, sizeof(reply)))
+		return -EIO;
+
+	/* The gauge returns the digest in reverse byte order. */
+	for (i = 0; i < sizeof(reply); i++)
+		if (reply[i] != rec->expected[sizeof(reply) - 1 - i])
+			return 0;
+	return 1;
+}
+
+/* Run before publishing the gauge, while the RK826 cannot own its bus. */
+static int bq_authenticate(struct oplus_bms_dev *chip)
+{
+	const struct bq_auth_record *records;
+	size_t size;
+	int i, rc, result = -ENODATA;
+
+	if (!IS_REACHABLE(CONFIG_QCOM_SMEM) || chip->cells != 2 ||
+	    chip->device_type == BQ_DEVICE_TYPE_BQ27541)
+		return -EOPNOTSUPP;
+
+	records = qcom_smem_get(QCOM_SMEM_HOST_ANY, 418, &size);
+	if (IS_ERR(records))
+		return PTR_ERR(records);
+
+	for (i = 1; i >= 0; i--) {
+		if (size < (i + 1) * sizeof(*records))
+			continue;
+		rc = bq_check_response(chip, &records[i]);
+		if (rc == 1)
+			return 1;
+		if (rc != -ENODATA)
+			result = rc;
+	}
+	return result;
 }
 
 static int bq_read_device_type(struct oplus_bms_dev *chip, int *val)
@@ -226,6 +305,35 @@ static bool bq_read_2cell_mv_locked(struct oplus_bms_dev *chip, int vpack_mv,
 	return true;
 }
 
+/* ZY0603 has an unreliable SOH register. Read both Qmax values
+ * only in a normal gauge window, never extend a VOOC reply transaction.
+ */
+static int bq_read_soh_locked(struct oplus_bms_dev *chip)
+{
+	u8 cmd[] = { BQ28Z610_MAC_CELL_EN_ADDR, 0x75, 0x00 };
+	u8 data[6];
+	int q1, q2, val;
+
+	if (chip->device_type != BQ_DEVICE_TYPE_ZY0603) {
+		if (bq_read_word(chip, BQ_REG_SOH, &val) || !val || val > 120)
+			return -ENODATA;
+		return min(val, 100);
+	}
+
+	if (i2c_master_send(chip->client, cmd, sizeof(cmd)) != sizeof(cmd))
+		return -EIO;
+	usleep_range(1000, 1500);
+	if (bq_read_block(chip, cmd[0], data, sizeof(data)) ||
+	    data[0] != cmd[1] || data[1] != cmd[2])
+		return -EIO;
+	q1 = data[2] | data[3] << 8;
+	q2 = data[4] | data[5] << 8;
+	if (q1 < 500 || q1 > 8000 || q2 < 500 || q2 > 8000)
+		return -ENODATA;
+
+	return min((q1 + q2) * 100 / chip->snap.design_mah, 100);
+}
+
 static bool bq_valid_soc(int soc)
 {
 	return soc >= 0 && soc <= 100;
@@ -241,7 +349,7 @@ static bool bq_valid_voltage(int uv)
 	return uv >= 2500000 && uv <= 9500000;
 }
 
-static int oplus_bms_refresh_locked(struct oplus_bms_dev *chip)
+static int oplus_bms_refresh_locked(struct oplus_bms_dev *chip, bool sample_soh)
 {
 	int val, rc, errors = 0;
 	int vpack_mv = 0, c1 = 0, c2 = 0;
@@ -280,13 +388,13 @@ static int oplus_bms_refresh_locked(struct oplus_bms_dev *chip)
 
 	rc = bq_read_word(chip, BQ_REG_RM, &val);
 	if (!rc)
-		chip->rm_uah = val * 1000;
+		chip->rm_uah = val * chip->cells * 1000;
 	else
 		errors++;
 
 	rc = bq_read_word(chip, BQ_REG_FCC, &val);
 	if (!rc)
-		chip->fcc_uah = val * 1000;
+		chip->fcc_uah = val * chip->cells * 1000;
 	else
 		errors++;
 
@@ -312,6 +420,13 @@ static int oplus_bms_refresh_locked(struct oplus_bms_dev *chip)
 	cells_ok = bq_read_2cell_mv_locked(chip, vpack_mv, &c1, &c2);
 
 	if (!errors) {
+		if (sample_soh && !atomic_read(&g_bms_sv_active) &&
+		    (!chip->next_soh || time_after_eq(jiffies, chip->next_soh))) {
+			val = bq_read_soh_locked(chip);
+			if (val >= 0)
+				chip->snap.soh = val;
+			chip->next_soh = jiffies + (val < 0 ? 10 : 600) * HZ;
+		}
 		chip->snap.valid = true;
 		chip->snap.cells_valid = cells_ok;
 		chip->snap.timestamp_ns = ktime_get_boottime_ns();
@@ -356,7 +471,7 @@ static int oplus_bms_maybe_refresh_locked(struct oplus_bms_dev *chip)
 	int rc;
 
 	if (allow && stale) {
-		rc = oplus_bms_refresh_locked(chip);
+		rc = oplus_bms_refresh_locked(chip, true);
 		if (rc && !chip->has_cache)
 			return rc;
 		return 0;
@@ -426,7 +541,7 @@ static int oplus_bms_read_channel(struct oplus_bms_dev *chip, int chan, int *val
 		*val = chip->cycles;
 		break;
 	case OPLUS_BMS_CHARGE_FULL_DESIGN:
-		rc = -ENODATA;
+		*val = chip->snap.design_mah * 1000;
 		break;
 	case OPLUS_BMS_TIME_TO_FULL_NOW:
 		if (chip->ttf_s < 0) { rc = -ENODATA; break; }
@@ -560,13 +675,28 @@ int oplus_bms_sync_refresh(struct oplus_bms_snapshot *out)
 		return -ENODEV;
 
 	mutex_lock(&chip->lock);
-	rc = oplus_bms_refresh_locked(chip);
+	rc = oplus_bms_refresh_locked(chip, false);
 	if (!rc && out)
 		*out = chip->snap;
 	mutex_unlock(&chip->lock);
 	return rc;
 }
 EXPORT_SYMBOL_GPL(oplus_bms_sync_refresh);
+
+int oplus_bms_poll_snapshot(struct oplus_bms_snapshot *out)
+{
+	struct oplus_bms_dev *chip = READ_ONCE(g_oplus_bms);
+	int rc;
+
+	if (!chip)
+		return -ENODEV;
+	mutex_lock(&chip->lock);
+	rc = oplus_bms_maybe_refresh_locked(chip);
+	if (!rc)
+		*out = chip->snap;
+	mutex_unlock(&chip->lock);
+	return rc;
+}
 
 int oplus_bms_get_cached_snapshot(struct oplus_bms_snapshot *out)
 {
@@ -586,7 +716,6 @@ int oplus_bms_get_cached_snapshot(struct oplus_bms_snapshot *out)
 }
 EXPORT_SYMBOL_GPL(oplus_bms_get_cached_snapshot);
 
-static atomic_t g_bms_sv_active = ATOMIC_INIT(0);
 static atomic_t g_bms_chg_vbus_mv = ATOMIC_INIT(0);
 
 void oplus_bms_set_fastchg_state(bool sv_active, int chg_vbus_mv)
@@ -609,6 +738,7 @@ static int oplus_bms_probe(struct i2c_client *client)
 {
 	struct oplus_bms_dev *chip;
 	struct power_supply_config cfg = {};
+	u32 design_uah;
 	int rc, val;
 
 	dev_info(&client->dev, "oplus_bq28z610_bms probe start\n");
@@ -640,6 +770,18 @@ static int oplus_bms_probe(struct i2c_client *client)
 		return -ENODEV;
 	}
 	chip->identity_valid = true;
+	chip->cells = of_property_read_bool(client->dev.of_node, "qcom,batt_bq28z610") ? 2 : 1;
+	chip->snap.soh = -1;
+	if (of_property_read_u32(client->dev.of_node, "charge-full-design-microamp-hours",
+				 &design_uah) || design_uah < 500000 || design_uah > 20000000)
+		design_uah = 2250000 * chip->cells;
+	chip->snap.design_mah = design_uah / 1000;
+	chip->snap.hmac = bq_authenticate(chip);
+	if (chip->snap.hmac == -EPROBE_DEFER)
+		return -EPROBE_DEFER;
+	if (chip->snap.hmac < 0)
+		dev_warn(&client->dev, "gauge authentication unavailable: %d\n",
+			 chip->snap.hmac);
 	dev_info(&client->dev, "external gauge online, device_type=0x%04x\n", val);
 
 	chip->indio = devm_iio_device_alloc(&client->dev, 0);
@@ -669,7 +811,7 @@ static int oplus_bms_probe(struct i2c_client *client)
 	}
 
 	mutex_lock(&chip->lock);
-	rc = oplus_bms_refresh_locked(chip);
+	rc = oplus_bms_refresh_locked(chip, true);
 	mutex_unlock(&chip->lock);
 	if (rc)
 		dev_warn(&client->dev, "initial snapshot warm-up failed rc=%d\n", rc);
@@ -719,6 +861,6 @@ static struct i2c_driver oplus_bms_driver = {
 };
 module_i2c_driver(oplus_bms_driver);
 
-MODULE_DESCRIPTION("Read-only BQ28Z610 telemetry bridge for SM8250 SMB5/VOOC");
+MODULE_DESCRIPTION("BQ28Z610 telemetry bridge for SM8250 SMB5/VOOC");
 MODULE_AUTHOR("OPPO SM8250 5.15 Bring-up");
 MODULE_LICENSE("GPL v2");
