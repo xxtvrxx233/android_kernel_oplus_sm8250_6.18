@@ -1,0 +1,102 @@
+name: Build kernel (non-ksu)
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+env:
+  OPLUS_TARGET: rivena
+  BUILD_MODE: release
+  STOCK_BOOT_URL: https://github.com/xxtvrxx233/android_kernel_oplus_sm8250_6.18/releases/download/sample/boot_4.19_stock-ramdisk_mysterious-kernel-dtb.img
+  KBUILD_BUILD_USER: xxtvrxx233
+  KBUILD_BUILD_HOST: Github-actions
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: Install deps
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison flex libssl-dev \
+            libelf-dev libdw-dev libbpf-dev zlib1g-dev \
+            cpio python3 rsync wget git zip curl ccache \
+            erofs-utils \
+            llvm lld clang libclang-dev cmake build-essential
+          # Pin Rust 1.95.0: newer stable rustc rejects the kernel's
+          # -Zdebug-info-for-profiling flag (renamed in newer rustc).
+          rustup toolchain install 1.95.0 --profile minimal
+          rustup default 1.95.0
+          rustup component add rust-src --toolchain 1.95.0
+          rustup component add rustfmt --toolchain 1.95.0
+          cargo_bin="$(dirname "$(command -v cargo)")"
+          export PATH="$cargo_bin:$PATH"
+          if ! command -v bindgen >/dev/null 2>&1; then
+            cargo install --locked --version 0.73.2 bindgen-cli
+          fi
+          echo "$cargo_bin" >> "$GITHUB_PATH"
+          clang --version
+          rustc --version
+          bindgen --version
+
+      - name: Build pahole (>= 1.25 for --btf_features)
+        run: |
+          set -euo pipefail
+          git clone -q --depth=1 --branch v1.31 https://github.com/acmel/dwarves.git /tmp/dwarves
+          cd /tmp/dwarves
+          mkdir -p build && cd build
+          cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr ..
+          make -s -j"$(nproc --all)"
+          sudo make install
+          pahole --version
+
+      - name: Setup ccache
+        uses: hendrikmuhs/ccache-action@v1.2.24
+        with:
+          max-size: "4G"
+          key: kernel-6.18-ccache-${{ runner.os }}
+
+      - name: Run build script
+        run: |
+          chmod +x ./ci/build_ci.sh
+          ./ci/build_ci.sh
+        env:
+          KBUILD_BUILD_USER: "xxtvrxx233"
+          KBUILD_BUILD_HOST: "Github-actions"
+
+      - name: Upload boot image
+        uses: actions/upload-artifact@v7
+        with:
+          name: boot_rivena_6.18
+          path: dist/boot_rivena_6.18.img
+          archive: false
+
+      - name: Upload vendor_dlkm image
+        uses: actions/upload-artifact@v7
+        with:
+          name: vendor_dlkm
+          path: dist/vendor_dlkm.img
+          archive: false
+
+      - name: Upload output_ori archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: output_ori
+          path: dist/output_ori.zip
+          archive: false
+
+      - name: Upload failure build log
+        if: failure() && hashFiles('build.log') != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: rivena-6.18-build-log
+          path: build.log
+          archive: false

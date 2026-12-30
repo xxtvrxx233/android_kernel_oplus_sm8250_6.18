@@ -17,20 +17,22 @@ usage() {
 Usage: [OPLUS_TARGET=<board>] $0 <command> [args]
 
 Commands:
-  info          List registered SM8250 targets, or inspect one OPLUS_TARGET
-  dtb           Compile 6.18 SM8250 DTB(s) (--all or selected OPLUS_TARGET)
-  core          Configure, embed multi-DTB handoff table, and build arm64 Image
-                Options: --single-dtb (embed only OPLUS_TARGET DTB)
-  image         Incremental arm64 Image rebuild reusing existing KERNEL_OUT/.config
-                (enforces rustavailable and pre/post CONFIG_RUST + CONFIG_ASHMEM gates)
-  modules       Build out-of-tree modules under modules/ against KDIR
-  pack-boot     Pack Boot v2 image from stock boot.img + built Image
-  package-dlkm  Build 6.18.*-gated DLKM auto-loader zip bundle
-  help          Show this message
+  info              List registered SM8250 targets, or inspect one OPLUS_TARGET
+  dtb               Compile 6.18 SM8250 DTB(s) (--all or selected OPLUS_TARGET)
+  core              Configure, embed multi-DTB handoff table, and build arm64 Image
+                    Options: --single-dtb (embed only OPLUS_TARGET DTB)
+  image             Incremental arm64 Image rebuild reusing existing KERNEL_OUT/.config
+                    (enforces rustavailable and pre/post CONFIG_RUST + CONFIG_ASHMEM gates)
+  modules           Build out-of-tree modules under modules/ against KDIR
+  pack-boot         Pack Boot v2 image from stock boot.img + built Image
+  package-dlkm      Build 6.18.*-gated DLKM auto-loader zip bundle
+  pack-vendor-dlkm  Build compressed EROFS vendor_dlkm image from built modules
+  help              Show this message
 
 Environment overrides:
   OPLUS_TARGET, BUILD_MODE (fast|release), KERNEL_OUT, KDIR, MODULES_OUT,
-  JOBS, CLANG_PATH, RUST_BIN_DIR, BINDGEN, LIBCLANG_PATH
+  JOBS, CLANG_PATH, RUST_BIN_DIR, BINDGEN, LIBCLANG_PATH,
+  EXTRA_CONFIG_FRAGMENT (optional extra Kconfig fragment merged after base fragments)
 USAGE
 }
 
@@ -51,13 +53,16 @@ setup_toolchain() {
       exit 2
     }
   done
+  local cc_tool="${CC:-clang}"
+  local hostcc_tool="${HOSTCC:-clang}"
+  local hostcxx_tool="${HOSTCXX:-clang++}"
   MAKE_ARGS=(
     -C "$ROOT_DIR"
     O="$KERNEL_OUT"
     ARCH=arm64
     LLVM=1
     LLVM_IAS=1
-    CC=clang
+    CC="$cc_tool"
     LD=ld.lld
     AR=llvm-ar
     NM=llvm-nm
@@ -65,8 +70,8 @@ setup_toolchain() {
     OBJDUMP=llvm-objdump
     READELF=llvm-readelf
     STRIP=llvm-strip
-    HOSTCC=clang
-    HOSTCXX=clang++
+    HOSTCC="$hostcc_tool"
+    HOSTCXX="$hostcxx_tool"
     HOSTLD=ld.lld
     -j"$JOBS"
   )
@@ -129,6 +134,13 @@ configure_kernel() {
   elif [[ "$BUILD_MODE" != "release" ]]; then
     echo "error: unsupported BUILD_MODE='$BUILD_MODE' (use fast or release)" >&2
     exit 2
+  fi
+  if [[ -n "${EXTRA_CONFIG_FRAGMENT:-}" ]]; then
+    [[ -f "$EXTRA_CONFIG_FRAGMENT" ]] || {
+      echo "error: EXTRA_CONFIG_FRAGMENT not found: $EXTRA_CONFIG_FRAGMENT" >&2
+      exit 2
+    }
+    frags+=("$EXTRA_CONFIG_FRAGMENT")
   fi
   KCONFIG_CONFIG="$KERNEL_OUT/.config" \
     "$ROOT_DIR/scripts/kconfig/merge_config.sh" -m -O "$KERNEL_OUT" \
@@ -271,6 +283,10 @@ cmd_package_dlkm() {
   python3 -B "$ROOT_DIR/tools/sm8250/build_dlkm_pkg.py" --target "$OPLUS_TARGET" "$@"
 }
 
+cmd_pack_vendor_dlkm() {
+  python3 -B "$ROOT_DIR/tools/sm8250/build_vendor_dlkm.py" --target "$OPLUS_TARGET" "$@"
+}
+
 case "${1:-help}" in
   info) shift; cmd_info "$@" ;;
   dtb) shift; cmd_dtb "$@" ;;
@@ -279,6 +295,7 @@ case "${1:-help}" in
   modules) shift; cmd_modules "$@" ;;
   pack-boot) shift; cmd_pack_boot "$@" ;;
   package-dlkm) shift; cmd_package_dlkm "$@" ;;
+  pack-vendor-dlkm) shift; cmd_pack_vendor_dlkm "$@" ;;
   help|-h|--help) usage ;;
   *) echo "error: unknown command: $1" >&2; usage >&2; exit 2 ;;
 esac
