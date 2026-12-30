@@ -529,6 +529,7 @@
 		qcom,charging_clock-gpio = <&tlmm 121 GPIO_ACTIVE_HIGH>;
 		qcom,charging_data-gpio = <&tlmm 122 GPIO_ACTIVE_HIGH>;
 		qcom,vooc_asic_id-gpio = <&tlmm 64 GPIO_ACTIVE_HIGH>;
+		qcom,chargerid_switch-gpio = <&tlmm 50 GPIO_ACTIVE_HIGH>;
 		status = "okay";
 	};
 };
