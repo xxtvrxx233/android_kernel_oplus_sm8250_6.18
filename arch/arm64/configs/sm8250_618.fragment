@@ -21,6 +21,10 @@ CONFIG_ASHMEM=y
 # SM8250 embedded mainline FDT handoff & OPLUS bring-up essentials
 CONFIG_SM8250_FDT_HANDOFF=y
 CONFIG_OPLUS_KMSG_WB=y
+# Keep ramoops crash dumps uncompressed plaintext so partial DRAM channel
+# decay during a forced cold reset never invalidates the entire stack trace.
+# CONFIG_PSTORE_COMPRESS is not set
+CONFIG_BOOTPARAM_HARDLOCKUP_PANIC=y
 CONFIG_OPLUS_MANIFEST=y
 CONFIG_OPLUS_FEATURE_HANS=y
 
@@ -244,8 +248,12 @@ CONFIG_ATH_COMMON=y
 CONFIG_ATH11K=y
 CONFIG_ATH11K_PCI=y
 
-# Phase 2.3: Bluetooth (QCA6390 /dev/btpower + /dev/ttyHS0)
+# Phase 2.3: Bluetooth (QCA6390 /dev/btpower + /dev/ttyHS0 + SLIMbus A2DP offload)
 CONFIG_SM8250_BTPOWER=y
+CONFIG_QCOM_BAM_DMA=y
+CONFIG_SLIMBUS=y
+CONFIG_SLIM_QCOM_NGD_CTRL=y
+CONFIG_SND_SOC_QCOM_BTFM_SLIM=y
 
 # SLPI Sensors SSC (project-driven SMEM 130 + rails + /dev/sensors)
 CONFIG_SM8250_SSC=y

@@ -21,6 +21,7 @@
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/kernel.h>
+#include <linux/ktime.h>
 #include <linux/limits.h>
 #include <linux/init.h>
 #include <linux/of.h>
@@ -325,6 +326,8 @@ struct qcom_pcie {
 	bool wake_irq_wake_enabled;
 	atomic_long_t wake_irq_cnt;
 	bool rp_resume_snap_logged;
+	ktime_t perst_assert_time;
+	bool perst_asserted;
 	bool rc_suspended;
 	bool rc_rpm_released;
 	bool rc_rpm_forced;
@@ -391,6 +394,10 @@ static void qcom_pcie_put_clk(void *data)
 static void qcom_ep_reset_assert(struct qcom_pcie *pcie)
 {
 	qcom_perst_assert(pcie, true);
+	if (!pcie->perst_asserted) {
+		pcie->perst_assert_time = ktime_get_boottime();
+		pcie->perst_asserted = true;
+	}
 }
 
 static void qcom_ep_reset_deassert(struct qcom_pcie *pcie)
@@ -398,17 +405,31 @@ static void qcom_ep_reset_deassert(struct qcom_pcie *pcie)
 	/* Ensure that PERST has been asserted for at least 100 ms */
 	msleep(PCIE_T_PVPERL_MS);
 	qcom_perst_assert(pcie, false);
+	pcie->perst_asserted = false;
 }
 
 static void qcom_ep_reset_deassert_fast(struct qcom_pcie *pcie)
 {
 	/*
-	 * During system resume PERST# has already remained asserted across
-	 * suspend while endpoint rails stayed up; 10 ms satisfies T_PERST-CLK
-	 * (100 us) with wide margin without burning 100 ms per RC.
+	 * During normal deep sleep PERST# has already remained asserted well
+	 * past T_PVPERL (100 ms), so 10 ms satisfies T_PERST-CLK without
+	 * burning 100 ms per RC. If suspend aborted early, pad the remainder
+	 * of T_PVPERL using boottime so endpoints finish reset before LTSSM.
 	 */
-	usleep_range(10000, 12000);
+	if (pcie->perst_asserted) {
+		s64 elapsed_ms = ktime_ms_delta(ktime_get_boottime(),
+						pcie->perst_assert_time);
+
+		if (elapsed_ms < PCIE_T_PVPERL_MS)
+			msleep(PCIE_T_PVPERL_MS -
+			       (unsigned int)max_t(s64, elapsed_ms, 0));
+		else
+			usleep_range(10000, 12000);
+	} else {
+		usleep_range(10000, 12000);
+	}
 	qcom_perst_assert(pcie, false);
+	pcie->perst_asserted = false;
 }
 
 static void qcom_pci_config_ecam(struct dw_pcie_rp *pp)
@@ -1453,18 +1474,23 @@ static int qcom_pcie_post_init_2_9_0(struct qcom_pcie *pcie)
 	return 0;
 }
 
-static bool qcom_pcie_link_up(struct dw_pcie *pci)
+static bool qcom_pcie_link_up_raw(struct dw_pcie *pci)
 {
 	u16 offset;
 	u16 val;
-
-	if (READ_ONCE(pci->cfg_access_disabled))
-		return false;
 
 	offset = dw_pcie_find_capability(pci, PCI_CAP_ID_EXP);
 	val = readw(pci->dbi_base + offset + PCI_EXP_LNKSTA);
 
 	return val & PCI_EXP_LNKSTA_DLLLA;
+}
+
+static bool qcom_pcie_link_up(struct dw_pcie *pci)
+{
+	if (READ_ONCE(pci->cfg_access_disabled))
+		return false;
+
+	return qcom_pcie_link_up_raw(pci);
 }
 
 static void qcom_pcie_phy_power_off(struct qcom_pcie *pcie)
@@ -3081,6 +3107,14 @@ int qcom_pcie_rc_resume(struct pci_dev *ep_pdev)
 		}
 	}
 
+	if (qcom_pcie_is_sm8250(pcie) && pcie->domain >= 0 && pcie->domain < 32) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&sm8250_rc_pm_lock, flags);
+		sm8250_rc_collapsed_mask &= ~BIT(pcie->domain);
+		spin_unlock_irqrestore(&sm8250_rc_pm_lock, flags);
+	}
+
 	qcom_pcie_icc_opp_update(pcie);
 	qcom_pcie_wake_irq_set(pcie, true);
 	WRITE_ONCE(pcie->rc_suspended, false);
@@ -3093,10 +3127,13 @@ err_deinit:
 	WRITE_ONCE(pci->cfg_access_disabled, true);
 	smp_wmb();
 	qcom_ep_reset_assert(pcie);
-	val = readl(pcie->parf + PARF_LTSSM);
-	val &= ~LTSSM_EN;
-	writel(val, pcie->parf + PARF_LTSSM);
-	wmb();
+	if (!qcom_pcie_is_sm8250_rc2_compat(pcie)) {
+		val = readl(pcie->parf + PARF_LTSSM);
+		val &= ~LTSSM_EN;
+		writel(val, pcie->parf + PARF_LTSSM);
+		/* Ensure LTSSM disable completes before sleep pinctrl. */
+		wmb();
+	}
 	pinctrl_pm_select_sleep_state(pci->dev);
 	writel(readl(pcie->parf + PARF_PHY_CTRL) | PHY_TEST_PWR_DOWN,
 	       pcie->parf + PARF_PHY_CTRL);
@@ -3117,7 +3154,13 @@ err_icc_put:
 		dev_pm_opp_set_opp(pci->dev, NULL);
 err_rpm_put:
 	if (!pcie->rc_rpm_released) {
-		pm_runtime_put_sync(pci->dev);
+		if (pci->dev->power.is_prepared) {
+			pm_runtime_put_noidle(pci->dev);
+			pm_runtime_force_suspend(pci->dev);
+			pcie->rc_rpm_forced = true;
+		} else {
+			pm_runtime_put_sync(pci->dev);
+		}
 		pcie->rc_rpm_released = true;
 	}
 	mutex_unlock(&pcie->rc_lock);
@@ -3369,17 +3412,7 @@ int qcom_pcie_rc_drv_suspend(struct pci_dev *ep_pdev)
 		pcie->rp_irq_disabled = true;
 	}
 
-	ret = qcom_pcie_drv_send_cmd(pci->dev, 0, QCOM_PCIE_DRV_CMD_ENABLE,
-				     QCOM_PCIE_DRV_L1SS_TIMEOUT_MS);
-	if (ret) {
-		if (pcie->rp_irq_disabled && pcie->rp_irq > 0) {
-			enable_irq(pcie->rp_irq);
-			pcie->rp_irq_disabled = false;
-		}
-		mutex_unlock(&pcie->rc_lock);
-		return ret;
-	}
-
+	/* Quiesce MSI handlers before handing RC0 L1.2 control to ADSP DRV. */
 	pcie->drv_msi_disabled_mask = 0;
 	if (pp->has_msi_ctrl) {
 		num_ctrls = min_t(unsigned int,
@@ -3391,6 +3424,23 @@ int qcom_pcie_rc_drv_suspend(struct pci_dev *ep_pdev)
 				pcie->drv_msi_disabled_mask |= BIT(ctrl);
 			}
 		}
+	}
+
+	ret = qcom_pcie_drv_send_cmd(pci->dev, 0, QCOM_PCIE_DRV_CMD_ENABLE,
+				     QCOM_PCIE_DRV_L1SS_TIMEOUT_MS);
+	if (ret) {
+		for (ctrl = 0; ctrl < MAX_MSI_CTRLS; ctrl++) {
+			if ((pcie->drv_msi_disabled_mask & BIT(ctrl)) &&
+			    pp->msi_irq[ctrl] > 0)
+				enable_irq(pp->msi_irq[ctrl]);
+		}
+		pcie->drv_msi_disabled_mask = 0;
+		if (pcie->rp_irq_disabled && pcie->rp_irq > 0) {
+			enable_irq(pcie->rp_irq);
+			pcie->rp_irq_disabled = false;
+		}
+		mutex_unlock(&pcie->rc_lock);
+		return ret;
 	}
 
 	WRITE_ONCE(pci->cfg_access_disabled, true);
@@ -3523,6 +3573,25 @@ int qcom_pcie_rc_drv_resume(struct pci_dev *ep_pdev)
 	val &= ~(PARF_CLKREQ_IN_ENABLE | PARF_CLKREQ_IN_VALUE);
 	writel_relaxed(val, pcie->parf + PARF_CLKREQ_OVERRIDE);
 	wmb();
+
+	/*
+	 * Confirm link is active via raw DBI before clearing
+	 * cfg_access_disabled and reopening MSI or endpoint BAR0.
+	 */
+	{
+		bool link_up = false;
+
+		ret = read_poll_timeout(qcom_pcie_link_up_raw, link_up, link_up,
+					500, 50000, false, pci);
+		if (ret) {
+			dev_err(pci->dev,
+				"RC0 DRV resume link inactive after CLKREQ ungate (cmd_ret=%d pm_stts=0x%08x clkreq_ovr=0x%x)\n",
+				cmd_ret,
+				readl_relaxed(pcie->parf + PARF_PM_STTS),
+				readl_relaxed(pcie->parf + PARF_CLKREQ_OVERRIDE));
+			goto err_clks;
+		}
+	}
 
 	WRITE_ONCE(pci->cfg_access_disabled, false);
 	smp_wmb();
