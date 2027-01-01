@@ -3,7 +3,7 @@
 
 OPLUS_BOARD_NAME            ?= rivena
 OPLUS_PROJECT_ID            ?= 21615
-OPLUS_AB_SLOTS              ?= 1
+OPLUS_AB_SLOTS              ?= 0
 OPLUS_DTB_NAME              ?= qcom/sm8250-oplus-21615.dtb
 OPLUS_KMSG_WB_PART          ?= oplusreserve5
 OPLUS_PANEL_FAMILY          ?= amb655x

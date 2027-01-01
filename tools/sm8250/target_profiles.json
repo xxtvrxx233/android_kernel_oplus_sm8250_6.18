@@ -30,7 +30,7 @@
       "device_model": "RMX3366",
       "device_name": "Realme GT Master Explorer",
       "project_id": 21615,
-      "ab_slots": 1,
+      "ab_slots": 0,
       "partition": "oplusreserve5",
       "panel_family": "amb655x",
       "dtb_name": "qcom/sm8250-oplus-21615.dtb",
