@@ -10,10 +10,20 @@ MODULE_SUBDIR = "lib/modules/6.18"
 SELINUX_LABEL = "u:object_r:vendor_file:s0"
 
 
-def module_list() -> list[str]:
-    path = REPO_ROOT / "boards" / "common" / "modules.vendor.common"
-    return [line.strip() for line in path.read_text(encoding="utf-8").splitlines()
-            if line.strip() and not line.strip().startswith("#")]
+def module_list(target: str) -> list[str]:
+    paths = [
+        REPO_ROOT / "boards" / "common" / "modules.vendor.common",
+        REPO_ROOT / "boards" / target / "modules.vendor",
+    ]
+    modules: list[str] = []
+    for path in paths:
+        if not path.is_file():
+            continue
+        for line in path.read_text(encoding="utf-8").splitlines():
+            name = line.strip()
+            if name and not name.startswith("#") and name not in modules:
+                modules.append(name)
+    return modules
 
 
 def build_tar(src_root: Path, out_tar: Path) -> None:
@@ -60,7 +70,7 @@ def main() -> None:
     if not mkfs:
         raise SystemExit("error: mkfs.erofs not found in PATH")
 
-    modules = module_list()
+    modules = module_list(args.target)
     for name in modules:
         ko = args.module_dir / name
         if not ko.is_file():

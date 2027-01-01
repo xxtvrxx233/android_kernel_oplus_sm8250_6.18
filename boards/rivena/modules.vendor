@@ -1,0 +1,13 @@
+oplus_bsp_dfr_keyevent_handler.ko
+oplus_bsp_dfr_theia.ko
+oplus_bsp_dfr_shutdown_detect.ko
+oplus_bsp_dfr_hung_task_enhance.ko
+oplus_bsp_dfr_combkey_monitor.ko
+oplus_bsp_dft_kernel_fb.ko
+oplus_trace_sensor_err.ko
+oplus_sensor_feedback.ko
+oplus_network_score.ko
+oplus_network_game_first.ko
+oplus_network_tuning.ko
+oplus_connectivity_sla.ko
+oplus_locking_strategy.ko
