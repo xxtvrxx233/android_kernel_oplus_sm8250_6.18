@@ -607,3 +607,50 @@
 		input-enable;
 	};
 };
+
+/*
+ * rivena microphone hardware: MIC BIAS1/2/3 supply 2.7 V and MIC BIAS4
+ * supplies 1.8 V; the analog mics are wired to AMIC1 (MIC BIAS1),
+ * AMIC2 (MIC BIAS2) and AMIC5 (MIC BIAS3). The generic OPLUS DTS uses
+ * the upstream MTP defaults (MIC BIAS1/3 = 1.8 V, AMIC5 on MIC BIAS4),
+ * which leaves the analog capture mics unpowered on this board.
+ */
+&wcd938x {
+	qcom,micbias1-microvolt = <2700000>;
+	qcom,micbias2-microvolt = <2700000>;
+	qcom,micbias3-microvolt = <2700000>;
+	qcom,micbias4-microvolt = <1800000>;
+};
+
+&sound {
+	audio-routing =
+		"IN1_HPHL", "HPHL_OUT",
+		"IN2_HPHR", "HPHR_OUT",
+		"AMIC1", "MIC BIAS1",
+		"AMIC2", "MIC BIAS2",
+		"AMIC5", "MIC BIAS3",
+		"TX SWR_ADC0", "ADC1_OUTPUT",
+		"TX SWR_ADC1", "ADC2_OUTPUT",
+		"TX SWR_ADC2", "ADC3_OUTPUT",
+		"TX SWR_ADC3", "ADC4_OUTPUT",
+		"TX SWR_DMIC0", "DMIC1_OUTPUT",
+		"TX SWR_DMIC1", "DMIC2_OUTPUT",
+		"TX SWR_DMIC2", "DMIC3_OUTPUT",
+		"TX SWR_DMIC3", "DMIC4_OUTPUT",
+		"TX SWR_DMIC4", "DMIC5_OUTPUT",
+		"TX SWR_DMIC5", "DMIC6_OUTPUT",
+		"TX SWR_DMIC6", "DMIC7_OUTPUT",
+		"TX SWR_DMIC7", "DMIC8_OUTPUT",
+		"TX DMIC0", "VA DMIC0",
+		"TX DMIC1", "VA DMIC1",
+		"TX DMIC2", "VA DMIC2",
+		"TX DMIC3", "VA DMIC3",
+		"TX DMIC4", "VA DMIC4",
+		"TX DMIC5", "VA DMIC5",
+		"VA DMIC0", "MIC BIAS1",
+		"VA DMIC1", "MIC BIAS1",
+		"VA DMIC2", "MIC BIAS4",
+		"VA DMIC3", "MIC BIAS3",
+		"VA DMIC4", "MIC BIAS4",
+		"VA DMIC5", "MIC BIAS4";
+};
