@@ -1521,7 +1521,8 @@ static int qcom_pcie_phy_power_on(struct qcom_pcie *pcie)
 	return 0;
 }
 
-static int qcom_pcie_host_init_common(struct dw_pcie_rp *pp, bool fast_perst)
+static int qcom_pcie_host_init_common(struct dw_pcie_rp *pp, bool fast_perst,
+				      bool defer_perst)
 {
 	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
 	struct qcom_pcie *pcie = to_qcom_pcie(pci);
@@ -1557,10 +1558,12 @@ static int qcom_pcie_host_init_common(struct dw_pcie_rp *pp, bool fast_perst)
 
 	qcom_pcie_clear_aspm_l0s(pcie->pci);
 
-	if (fast_perst)
-		qcom_ep_reset_deassert_fast(pcie);
-	else
-		qcom_ep_reset_deassert(pcie);
+	if (!defer_perst) {
+		if (fast_perst)
+			qcom_ep_reset_deassert_fast(pcie);
+		else
+			qcom_ep_reset_deassert(pcie);
+	}
 
 	if (pcie->cfg->ops->config_sid) {
 		ret = pcie->cfg->ops->config_sid(pcie);
@@ -1582,7 +1585,7 @@ err_deinit:
 
 static int qcom_pcie_host_init(struct dw_pcie_rp *pp)
 {
-	return qcom_pcie_host_init_common(pp, false);
+	return qcom_pcie_host_init_common(pp, false, false);
 }
 
 static void qcom_pcie_host_deinit(struct dw_pcie_rp *pp)
@@ -2562,7 +2565,9 @@ static int qcom_pcie_resume_noirq(struct device *dev)
 	if (pcie->suspended) {
 		struct dw_pcie *pci = pcie->pci;
 
-		ret = qcom_pcie_host_init_common(&pci->pp, pcie->link_down_suspend);
+		ret = qcom_pcie_host_init_common(&pci->pp,
+						 pcie->link_down_suspend,
+						 false);
 		if (ret)
 			return ret;
 
@@ -2982,6 +2987,54 @@ int qcom_pcie_rc_suspend(struct pci_dev *ep_pdev, bool link_down)
 }
 EXPORT_SYMBOL_GPL(qcom_pcie_rc_suspend);
 
+static int qcom_pcie_rc_wait_for_link(struct qcom_pcie *pcie)
+{
+	struct dw_pcie *pci = pcie->pci;
+	u32 offset, val, ltssm;
+	int retries;
+
+	if (!qcom_pcie_is_sm8250_rc2_compat(pcie))
+		return dw_pcie_wait_for_link(pci);
+
+	/*
+	 * SDX55M enforces a ~1.5 s WAKE# link-up watchdog. Normal Gen3 x2
+	 * retrain finishes in <30 ms; cap stuck-POLL_ACTIVE wait at ~300 ms
+	 * so mhi_pci_resume_link_and_audit() can retry well before ERRFATAL.
+	 */
+	for (retries = 0; retries < 60; retries++) {
+		if (dw_pcie_link_up(pci))
+			break;
+		usleep_range(5000, 6000);
+	}
+
+	if (retries >= 60) {
+		ltssm = dw_pcie_get_ltssm(pci);
+		if (ltssm == DW_PCIE_LTSSM_DETECT_QUIET ||
+		    ltssm == DW_PCIE_LTSSM_DETECT_ACT) {
+			dev_info(pci->dev, "Device not found\n");
+			return -ENODEV;
+		}
+		if (ltssm == DW_PCIE_LTSSM_POLL_ACTIVE ||
+		    ltssm == DW_PCIE_LTSSM_POLL_COMPLIANCE) {
+			dev_info(pci->dev, "Device found, but not active\n");
+			return -EIO;
+		}
+		dev_info(pci->dev, "Phy link never came up\n");
+		return -ETIMEDOUT;
+	}
+
+	if (pci->max_link_speed > 2)
+		msleep(PCIE_RESET_CONFIG_WAIT_MS);
+
+	offset = dw_pcie_find_capability(pci, PCI_CAP_ID_EXP);
+	val = dw_pcie_readw_dbi(pci, offset + PCI_EXP_LNKSTA);
+	dev_info(pci->dev, "PCIe Gen.%u x%u link up\n",
+		 FIELD_GET(PCI_EXP_LNKSTA_CLS, val),
+		 FIELD_GET(PCI_EXP_LNKSTA_NLW, val));
+
+	return 0;
+}
+
 int qcom_pcie_rc_resume(struct pci_dev *ep_pdev)
 {
 	struct qcom_pcie *pcie = qcom_pcie_from_ep(ep_pdev);
@@ -3034,7 +3087,7 @@ int qcom_pcie_rc_resume(struct pci_dev *ep_pdev)
 
 	pinctrl_pm_select_default_state(pci->dev);
 
-	ret = qcom_pcie_host_init_common(&pci->pp, true);
+	ret = qcom_pcie_host_init_common(&pci->pp, true, true);
 	if (ret) {
 		dev_err(pci->dev, "RC%d host init failed: %d\n",
 			pci_domain_nr(ep_pdev->bus), ret);
@@ -3042,14 +3095,23 @@ int qcom_pcie_rc_resume(struct pci_dev *ep_pdev)
 	}
 
 	WRITE_ONCE(pci->cfg_access_disabled, false);
+	/* Ensure DBI/config access is enabled before setting up RC registers */
 	smp_wmb();
 
+	/*
+	 * Program RC DBI, lane width, max speed, presets, and iATU while
+	 * PERST# is still asserted (matching 5.15 msm_pcie_enable), then
+	 * deassert PERST# and immediately enable LTSSM so an already-awake
+	 * SDX55M cannot race link polling ahead of RC setup.
+	 */
 	ret = dw_pcie_setup_rc(&pci->pp);
 	if (ret) {
 		dev_err(pci->dev, "RC%d dw_pcie_setup_rc failed: %d\n",
 			pci_domain_nr(ep_pdev->bus), ret);
 		goto err_deinit;
 	}
+
+	qcom_ep_reset_deassert_fast(pcie);
 
 	ret = dw_pcie_start_link(pci);
 	if (ret) {
@@ -3058,7 +3120,7 @@ int qcom_pcie_rc_resume(struct pci_dev *ep_pdev)
 		goto err_deinit;
 	}
 
-	ret = dw_pcie_wait_for_link(pci);
+	ret = qcom_pcie_rc_wait_for_link(pcie);
 	if (ret) {
 		u32 elbi_stts = pci->elbi_base ? readl_relaxed(pci->elbi_base + 0x08) : 0;
 		u32 aux_freq = dw_pcie_readl_dbi(pci, PCIE_AUX_CLK_FREQ_REG);

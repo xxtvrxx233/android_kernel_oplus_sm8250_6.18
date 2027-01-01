@@ -533,6 +533,18 @@
 				reg = <APR_SVC_ADSP_CVP>;
 				qcom,protection-domain = "avs/audio", "msm/adsp/audio_pd";
 			};
+
+			q6lsm: service@d {
+				compatible = "qcom,q6lsm";
+				reg = <APR_SVC_LSM>;
+				qcom,protection-domain = "avs/audio", "msm/adsp/audio_pd";
+				qcom,adsp-dma-dev = <&q6asmdai>;
+
+				q6lsmdai: dais {
+					compatible = "qcom,q6lsm-dais";
+					#sound-dai-cells = <1>;
+				};
+			};
 		};
 	};
 };
@@ -769,6 +781,70 @@
 		qcom,pcm-id = <15>;
 		cpu {
 			sound-dai = <&q6voicedai 1>;
+		};
+	};
+
+	listen1-dai-link {
+		link-name = "Listen 1 Audio Service";
+		qcom,pcm-id = <16>;
+		cpu {
+			sound-dai = <&q6lsmdai 0>;
+		};
+	};
+
+	listen2-dai-link {
+		link-name = "Listen 2 Audio Service";
+		qcom,pcm-id = <17>;
+		cpu {
+			sound-dai = <&q6lsmdai 1>;
+		};
+	};
+
+	listen3-dai-link {
+		link-name = "Listen 3 Audio Service";
+		qcom,pcm-id = <18>;
+		cpu {
+			sound-dai = <&q6lsmdai 2>;
+		};
+	};
+
+	listen4-dai-link {
+		link-name = "Listen 4 Audio Service";
+		qcom,pcm-id = <19>;
+		cpu {
+			sound-dai = <&q6lsmdai 3>;
+		};
+	};
+
+	listen5-dai-link {
+		link-name = "Listen 5 Audio Service";
+		qcom,pcm-id = <20>;
+		cpu {
+			sound-dai = <&q6lsmdai 4>;
+		};
+	};
+
+	listen6-dai-link {
+		link-name = "Listen 6 Audio Service";
+		qcom,pcm-id = <21>;
+		cpu {
+			sound-dai = <&q6lsmdai 5>;
+		};
+	};
+
+	listen7-dai-link {
+		link-name = "Listen 7 Audio Service";
+		qcom,pcm-id = <22>;
+		cpu {
+			sound-dai = <&q6lsmdai 6>;
+		};
+	};
+
+	listen8-dai-link {
+		link-name = "Listen 8 Audio Service";
+		qcom,pcm-id = <23>;
+		cpu {
+			sound-dai = <&q6lsmdai 7>;
 		};
 	};
 
@@ -1870,6 +1946,12 @@
 		oplus,sec_override1_reg = <0x007860c0>;
 		oplus,override1_en_value = <0x1>;
 		oplus,secureboot_compatible = <0x1>;
+	};
+
+	sensor_fb: sensor_fb {
+		compatible = "oplus,sensor-feedback";
+		master-id = <3>;
+		smem-id = <608>;
 	};
 
 	disp_rsc_diag: disp-rsc-diag@af20000 {

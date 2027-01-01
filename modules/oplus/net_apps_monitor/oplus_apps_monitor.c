@@ -251,7 +251,6 @@ static struct ctl_table apps_monitor_sysctl_table[] = {
 		.mode		= 0644,
 		.proc_handler	= proc_rrt_period_report_enable,
 	},
-	{ }
 };
 
 static void set_monitor_apps_param_default(void)

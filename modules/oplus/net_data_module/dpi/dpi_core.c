@@ -838,7 +838,6 @@ static struct ctl_table oplus_dpi_sysctl_table[] = {
 		.mode = 0644,
 		.proc_handler = proc_dointvec,
 	},
-	{}
 };
 
 static void data_free(void *data)

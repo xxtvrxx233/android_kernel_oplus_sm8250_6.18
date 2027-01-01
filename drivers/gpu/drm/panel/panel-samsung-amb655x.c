@@ -64,9 +64,10 @@ struct samsung_amb655x {
 
 #define AMB655X_DEFAULT_BRIGHTNESS	360	/* Stock 19805 dtbo 0x168 */
 
+/* Stock 19805 120 Hz AMB655X HBM DCS post-wait timings (us), live-tunable */
 static unsigned int hbm_on_delay_us = 18000;
 module_param(hbm_on_delay_us, uint, 0644);
-static unsigned int hbm_off_delay_us;
+static unsigned int hbm_off_delay_us = 8000;
 module_param(hbm_off_delay_us, uint, 0644);
 
 static const struct oplus_display_bl_alpha amb655x_fod_ba_lut[] = {
@@ -384,6 +385,8 @@ static const struct oplus_display_panel_desc amb655x_oplus_desc = {
 	.panel_name = "oplus20828samsung_amb655x_1080_2400_cmd",
 	.max_brightness = 2047, .bpp = 8, .dsc_enabled = 1, .fps = 120,
 	.fod_lut = amb655x_fod_ba_lut, .fod_lut_len = ARRAY_SIZE(amb655x_fod_ba_lut),
+	.sync_hbm_with_commit = true,
+	.hbm_exit_wait_vblank = true,
 	.get_of_node = amb655x_ofp_get_of_node,
 	.get_connector = amb655x_ofp_get_connector,
 	.is_prepared = amb655x_ofp_is_prepared,

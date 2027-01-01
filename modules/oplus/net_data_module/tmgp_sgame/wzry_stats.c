@@ -436,7 +436,6 @@ static struct ctl_table s_wzry_sysctl_table[] __read_mostly = {
 		.mode = 0644,
 		.proc_handler = proc_dointvec,
 	},
-	{}
 };
 
 
