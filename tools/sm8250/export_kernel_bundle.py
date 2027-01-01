@@ -12,7 +12,7 @@ compatible with ~/coloros_port/portkit/lib/vendor_kernel_gate.py:
   ├── dtbo.img            (only when --dtbo is supplied; default dtbo.mode=stock)
   ├── vmlinux.symvers     (optional; recommended for full symbol check)
   └── vendor/
-      ├── bin/vendor_modprobe_618.sh
+      ├── bin/vendor_modprobe.sh
       ├── etc/init/init.sm8250-6.18.rc
       └── lib/modules/6.18/
           ├── msm-vidc.ko
@@ -46,7 +46,7 @@ DEFAULT_KSRC = REPO_ROOT
 DEFAULT_KDIR = REPO_ROOT / "out"
 DEFAULT_MODULES_DIR = REPO_ROOT / "out/vendor-modules-618"
 DEFAULT_VENDOR_RC = REPO_ROOT / "boards/common/vendor_618/etc/init/init.sm8250-6.18.rc"
-DEFAULT_VENDOR_MODPROBE = REPO_ROOT / "boards/common/vendor_618/bin/vendor_modprobe_618.sh"
+DEFAULT_VENDOR_MODPROBE = REPO_ROOT / "boards/common/vendor_618/bin/vendor_modprobe.sh"
 
 SCHEMA_VERSION = 1
 SERIES = "6.18"
@@ -380,14 +380,76 @@ def _strip_debug_bytes(llvm_strip: str, blob: bytes, name: str) -> bytes:
 def _generate_modprobe_script() -> bytes:
     return (
         "#!/vendor/bin/sh\n"
-        "# Strictly gate Linux 6.18 module loading; safe no-op on 5.15 / 4.19.\n"
+        "# Route 6.18 module loads to the isolated 6.18 tree. Keep 4.19 unchanged.\n"
         "read -r linux label release rest < /proc/version || exit 1\n"
-        'case "$linux $label $release" in\n'
-        "    'Linux version 6.18.'*)\n"
+        'case "$release" in\n'
+        "    6.18.*) ;;\n"
+        "    *)\n"
+        '        case "${1:-}" in\n'
+        "            --load-early|--load-late) exit 0 ;;\n"
+        "        esac\n"
         '        exec /vendor/bin/modprobe "$@"\n'
         "        ;;\n"
         "esac\n"
-        "exit 0\n"
+        "\n"
+        "moddir=/vendor_dlkm/lib/modules/6.18\n"
+        "\n"
+        "is_loaded() {\n"
+        "    mname=${1//-/_}\n"
+        '    /vendor/bin/grep -q "^${mname} " /proc/modules 2>/dev/null\n'
+        "}\n"
+        "\n"
+        "load_one() {\n"
+        '    mod="$1"\n'
+        "    name=${mod%.ko}\n"
+        '    is_loaded "$name" && return 0\n'
+        '    if /vendor/bin/modprobe -d "$moddir" "$name" >/dev/null 2>&1; then\n'
+        "        return 0\n"
+        "    fi\n"
+        "    # Fall back to direct insmod for modules not yet listed in modules.dep.\n"
+        '    /vendor/bin/insmod "$moddir/${name}.ko" 2>/dev/null\n'
+        "}\n"
+        "\n"
+        "load_all() {\n"
+        '    list=""\n'
+        '    if [ -f "$moddir/modules.load" ]; then\n'
+        "        while read -r line; do\n"
+        "            case \"$line\" in ''|'#'*) continue ;; esac\n"
+        '            list="$list $line"\n'
+        '        done < "$moddir/modules.load"\n'
+        "    fi\n"
+        '    if [ -z "$list" ]; then\n'
+        '        for path in "$moddir"/*.ko; do\n'
+        '            [ -f "$path" ] || continue\n'
+        "            name=${path##*/}\n"
+        '            list="$list $name"\n'
+        "        done\n"
+        "    fi\n"
+        '    [ -n "$list" ] || exit 0\n'
+        "    rc=0\n"
+        "    for mod in $list; do\n"
+        '        load_one "$mod" || rc=1\n'
+        "    done\n"
+        '    exit "$rc"\n'
+        "}\n"
+        "\n"
+        'case "${1:-}" in\n'
+        "    --load-early|--load-late)\n"
+        "        shift\n"
+        '        if [ "$#" -gt 0 ]; then\n'
+        "            rc=0\n"
+        '            for m in "$@"; do\n'
+        '                load_one "$m" || rc=1\n'
+        "            done\n"
+        '            exit "$rc"\n'
+        "        fi\n"
+        "        load_all\n"
+        "        ;;\n"
+        "    *)\n"
+        "        # Stock 4.19 module names must never fall through to the flat tree.\n"
+        "        exit 0\n"
+        "        ;;\n"
+        "esac\n"
     ).encode("utf-8")
 
 
@@ -397,8 +459,8 @@ def _generate_init_rc(mod_names: list[str]) -> bytes:
         # ODM assigns device ownership on post-fs-data. Publish both nodes
         # during post-fs without moving the camera or video drivers earlier.
         early = (
-            "service sm8250_618_midas /vendor/bin/vendor_modprobe_618.sh "
-            f"-a -d /vendor/{MODULE_SUBDIR} oplus_bsp_midas\n"
+            "service sm8250_618_midas /vendor/bin/vendor_modprobe.sh "
+            "--load-early oplus_bsp_midas\n"
             "    disabled\n"
             "    oneshot\n"
             "    seclabel u:r:vendor_modprobe:s0\n\n"
@@ -407,14 +469,14 @@ def _generate_init_rc(mod_names: list[str]) -> bytes:
         ).encode("utf-8")
         late = [name for name in mod_names if name != "oplus_bsp_midas"]
         return early + (_generate_init_rc(late) if late else b"")
-    mod_args = " ".join(mod_names)
     return (
         "# Native SM8250 Linux 6.18 vendor orchestration (zero KSU dependency).\n"
         "# Installed at /vendor/etc/init/init.sm8250-6.18.rc (auto-loaded by init;\n"
         "# no init.qcom.rc import required).\n"
         "#\n"
         "# Strict 6.18-only gating (100% no-op on 5.15 / 4.19):\n"
-        "#   1. /vendor/bin/vendor_modprobe_618.sh checks /proc/version for 'Linux version 6.18.*'.\n"
+        "#   1. /vendor/bin/vendor_modprobe.sh switches on /proc/version '6.18.*' and\n"
+        "#      loads /vendor_dlkm/lib/modules/6.18.\n"
         "#   2. Property triggers check ro.boot.sm8250_kernel=6.18 (bootloader_prop, readable\n"
         "#      by vendor_init per plat_property_contexts:1087 & plat_sepolicy.cil:25141),\n"
         "#      provided by 6.18 boot cmdline 'androidboot.sm8250_kernel=6.18'.\n"
@@ -422,7 +484,7 @@ def _generate_init_rc(mod_names: list[str]) -> bytes:
         "#      / boot cmdline 'androidboot.vbmeta.device_state=unlocked' (any optional\n"
         "#      userspace BL-state spoofing should run after boot_completed=1).\n"
         "\n"
-        f"service sm8250_618_modules /vendor/bin/vendor_modprobe_618.sh -a -d /vendor/{MODULE_SUBDIR} {mod_args}\n"
+        "service sm8250_618_modules /vendor/bin/vendor_modprobe.sh --load-late\n"
         "    disabled\n"
         "    oneshot\n"
         "    seclabel u:r:vendor_modprobe:s0\n"
@@ -806,7 +868,7 @@ def build_bundle(args: argparse.Namespace) -> int:
         else:
             modprobe_bytes = _generate_modprobe_script()
         emit_vendor_file(
-            "bin/vendor_modprobe_618.sh",
+            "bin/vendor_modprobe.sh",
             modprobe_bytes,
             uid=0,
             gid=2000,
@@ -933,7 +995,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--symvers", help="Path to vmlinux.symvers (default: <kdir>/vmlinux.symvers)")
     p.add_argument("--no-symvers", action="store_true", help="Skip bundling/checking vmlinux.symvers")
     p.add_argument("--vendor-rc", help="Override generated etc/init/init.sm8250-6.18.rc")
-    p.add_argument("--vendor-modprobe", help="Override generated bin/vendor_modprobe_618.sh")
+    p.add_argument("--vendor-modprobe", help="Override generated bin/vendor_modprobe.sh")
     p.add_argument("--llvm-strip", help="Path to llvm-strip binary")
     p.add_argument("--strip-debug", dest="strip_debug", action="store_true", default=True,
                    help="Strip .debug* sections on staged .ko files (default: enabled)")
