@@ -10,6 +10,12 @@ setup_ci_env() {
     OPLUS_TARGET="${OPLUS_TARGET:-rivena}"
     BUILD_MODE="${BUILD_MODE:-release}"
     STOCK_BOOT_URL="${STOCK_BOOT_URL:-https://github.com/xxtvrxx233/android_kernel_oplus_sm8250_6.18/releases/download/sample/boot_4.19_stock-ramdisk_mysterious-kernel-dtb.img}"
+    VENDOR_DLKM_BUILD_DATE="${VENDOR_DLKM_BUILD_DATE:-$(LC_ALL=C TZ=Asia/Shanghai date '+%a %b %e %H:%M:%S CST %Y')}"
+    VENDOR_DLKM_BUILD_DATE_UTC="${VENDOR_DLKM_BUILD_DATE_UTC:-$(date -u +%s)}"
+    if [[ -z "${VENDOR_DLKM_GIT_HASH:-}" ]]; then
+        VENDOR_DLKM_GIT_HASH="${GITHUB_SHA:-$(git -C "$KERNEL_ROOT" rev-parse HEAD 2>/dev/null || true)}"
+    fi
+    export VENDOR_DLKM_BUILD_DATE VENDOR_DLKM_BUILD_DATE_UTC VENDOR_DLKM_GIT_HASH
     BUILD_LOG="$KERNEL_ROOT/build.log"
     DIST="$KERNEL_ROOT/dist"
     ORI_DIR="$DIST/output_ori"

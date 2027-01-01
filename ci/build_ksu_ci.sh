@@ -59,7 +59,10 @@ OPLUS_TARGET="$OPLUS_TARGET" "$KERNEL_ROOT/build.sh" pack-boot \
 echo "=== Pack vendor_dlkm image (lz4hc) ==="
 OPLUS_TARGET="$OPLUS_TARGET" "$KERNEL_ROOT/build.sh" pack-vendor-dlkm \
     --module-dir "$KERNEL_ROOT/out/modules/$OPLUS_TARGET" \
-    --out "$DLKM_IMAGE" 2>&1 | tee -a "$BUILD_LOG"
+    --out "$DLKM_IMAGE" \
+    --build-date "$VENDOR_DLKM_BUILD_DATE" \
+    --build-date-utc "$VENDOR_DLKM_BUILD_DATE_UTC" \
+    --git-hash "$VENDOR_DLKM_GIT_HASH" 2>&1 | tee -a "$BUILD_LOG"
 
 if command -v ccache >/dev/null 2>&1; then
     ccache -s 2>&1 | tee -a "$BUILD_LOG" || true

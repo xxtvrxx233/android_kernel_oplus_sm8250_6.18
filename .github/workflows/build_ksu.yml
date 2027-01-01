@@ -64,6 +64,13 @@ jobs:
           max-size: "4G"
           key: kernel-6.18-ksu-ccache-${{ runner.os }}
 
+      - name: Compute vendor_dlkm build props
+        run: |
+          set -euo pipefail
+          echo "VENDOR_DLKM_BUILD_DATE=$(LC_ALL=C TZ=Asia/Shanghai date '+%a %b %e %H:%M:%S CST %Y')" >> "$GITHUB_ENV"
+          echo "VENDOR_DLKM_BUILD_DATE_UTC=$(date -u +%s)" >> "$GITHUB_ENV"
+          echo "VENDOR_DLKM_GIT_HASH=${{ github.sha }}" >> "$GITHUB_ENV"
+
       - name: Run build script
         run: |
           chmod +x ./ci/build_ksu_ci.sh

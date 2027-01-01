@@ -1,0 +1,9 @@
+####################################
+# This is a partition for storing external kernel modules for 6.18 kernel
+# Note: This is not the official vendor_dlkm partition. vendor_dlkm does not exist on stock rom
+# This file was created by xxtvrxx233
+####################################
+ro.vendor_dlkm.build.date=Wk Mo day HH:MM:SS CST YYYY
+ro.vendor_dlkm.build.date.utc=
+ro.vendor_dlkm.build.git_hash=
+# end of file
