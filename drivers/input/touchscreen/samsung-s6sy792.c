@@ -52,6 +52,8 @@
 #define S6SY792_CMD_FLASH_READ_DATA 0xd2
 #define S6SY792_CMD_TOUCHHOLD_SWITCH 0x43
 #define S6SY792_CMD_GRIP_CONSTANT 0x42
+#define S6SY792_CMD_GRIP_DIRECTION 0xad
+#define S6SY792_CMD_WET_SWITCH 0x8b
 #define S6SY792_CMD_GAME_MODE 0x45
 #define S6SY792_CMD_REG_SMOOTH_LEVEL 0x96
 #define S6SY792_CMD_REG_SENSITIVE_LEVEL 0x91
@@ -318,7 +320,52 @@ DEFINE_TP_PROC_U32(game_switch_enable, g_tp_game_switch,
 DEFINE_TP_PROC_U32(smooth_level, g_tp_smooth_level,
 		   S6SY792_CMD_REG_SMOOTH_LEVEL, val);
 DEFINE_TP_PROC_U32(oplus_tp_limit_enable, g_tp_limit_enable, 0, 0);
-DEFINE_TP_PROC_U32(oplus_tp_direction, g_tp_direction, 0, 0);
+
+static int tp_oplus_tp_direction_show(struct seq_file *m, void *v)
+{
+	seq_printf(m, "%u\n", g_tp_direction);
+	return 0;
+}
+static int tp_oplus_tp_direction_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, tp_oplus_tp_direction_show, NULL);
+}
+static ssize_t tp_oplus_tp_direction_write(struct file *file,
+					   const char __user *ubuf,
+					   size_t count, loff_t *ppos)
+{
+	char kbuf[32];
+	struct s6sy792 *ts = READ_ONCE(g_s6sy792);
+	u32 val = 0;
+	int ret;
+
+	if (count >= sizeof(kbuf))
+		return -EINVAL;
+	if (copy_from_user(kbuf, ubuf, count))
+		return -EFAULT;
+	kbuf[count] = '\0';
+	if (kstrtou32(strim(kbuf), 0, &val) || val > 2)
+		return -EINVAL;
+	g_tp_direction = val;
+	if (ts && !ts->stopping) {
+		mutex_lock(&ts->lock);
+		ret = s6sy792_write_byte(ts, S6SY792_CMD_GRIP_DIRECTION, val);
+		/* Landscape grip zones and wet-mode tracking conflict in this FW. */
+		if (!ret && val)
+			ret = s6sy792_write_byte(ts, S6SY792_CMD_WET_SWITCH, 1);
+		mutex_unlock(&ts->lock);
+		if (ret)
+			return ret;
+	}
+	return count;
+}
+static const struct proc_ops tp_oplus_tp_direction_fops = {
+	.proc_open = tp_oplus_tp_direction_open,
+	.proc_read = seq_read,
+	.proc_write = tp_oplus_tp_direction_write,
+	.proc_lseek = seq_lseek,
+	.proc_release = single_release,
+};
 DEFINE_TP_PROC_U32(double_tap_enable, g_tp_double_tap, 0, 0);
 
 static int tp_sensitive_level_show(struct seq_file *m, void *v)
@@ -878,6 +925,7 @@ static int s6sy792_chunk_update(struct s6sy792 *ts, u32 addr, const u8 *data, u3
 }
 
 static void s6sy792_reset_hw(struct s6sy792 *ts);
+static void s6sy792_restore_grip_config(struct s6sy792 *ts);
 
 static int s6sy792_fw_update(struct s6sy792 *ts, const struct firmware *fw, bool force)
 {
@@ -1043,6 +1091,40 @@ static void s6sy792_reset_hw(struct s6sy792 *ts)
 	msleep(S6SY792_RESET_DELAY_MS);
 	s6sy792_wait_boot_complete(ts);
 	s6sy792_write_reg(ts, S6SY792_CMD_SENSE_ON, NULL, 0);
+	s6sy792_restore_grip_config(ts);
+}
+
+/*
+ * The edge-rejection sensitivity and touch direction live in volatile FW
+ * registers and are lost whenever the controller reboots (power-on, ESD
+ * recovery, resume).  Reapply them, mirroring sec_reset() in the stock
+ * oplus driver.  grip_para comes from DT ("sec_kernel_grip_para"); a value
+ * of zero means "not configured" and leaves the firmware default alone.
+ */
+static void s6sy792_restore_grip_config(struct s6sy792 *ts)
+{
+	u8 grip_buf[2];
+	u8 dir = g_tp_direction > 2 ? 0 : (u8)g_tp_direction;
+	int ret;
+
+	if (ts->kernel_grip_para) {
+		grip_buf[0] = (ts->kernel_grip_para >> 8) & 0xff;
+		grip_buf[1] = ts->kernel_grip_para & 0xff;
+		ret = s6sy792_write_reg(ts, S6SY792_CMD_GRIP_CONSTANT, grip_buf,
+					sizeof(grip_buf));
+		if (ret)
+			dev_warn(&ts->client->dev,
+				 "set grip constant 0x%04x failed: %d\n",
+				 ts->kernel_grip_para, ret);
+	}
+
+	ret = s6sy792_write_byte(ts, S6SY792_CMD_GRIP_DIRECTION, dir);
+	if (ret)
+		dev_warn(&ts->client->dev, "set grip direction %u failed: %d\n",
+			 dir, ret);
+	/* Landscape grip zones and wet-mode tracking conflict in this FW. */
+	if (dir)
+		s6sy792_write_byte(ts, S6SY792_CMD_WET_SWITCH, 1);
 }
 
 static void s6sy792_recover(struct work_struct *work)
