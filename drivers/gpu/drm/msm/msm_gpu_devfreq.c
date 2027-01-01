@@ -121,7 +121,7 @@ static int msm_devfreq_get_cur_freq(struct device *dev, unsigned long *freq)
 
 static struct devfreq_dev_profile msm_devfreq_profile = {
 	.timer = DEVFREQ_TIMER_DELAYED,
-	.polling_ms = 50,
+	.polling_ms = 10,
 	.target = msm_devfreq_target,
 	.get_dev_status = msm_devfreq_get_dev_status,
 	.get_cur_freq = msm_devfreq_get_cur_freq,
@@ -152,7 +152,7 @@ void msm_devfreq_init(struct msm_gpu *gpu)
 	 * where due to stalling waiting for vblank we could get stuck
 	 * at (for ex) 30fps at 50% utilization.
 	 */
-	priv->gpu_devfreq_config.upthreshold = 50;
+	priv->gpu_devfreq_config.upthreshold = 35;
 	priv->gpu_devfreq_config.downdifferential = 10;
 
 	mutex_init(&df->lock);
@@ -287,7 +287,9 @@ void msm_devfreq_boost(struct msm_gpu *gpu, unsigned factor)
 	dev_pm_qos_update_request(&df->boost_freq, freq);
 
 	msm_hrtimer_queue_work(&df->boost_work,
-			       ms_to_ktime(msm_devfreq_profile.polling_ms),
+			       ms_to_ktime(max_t(unsigned int,
+						 msm_devfreq_profile.polling_ms,
+						 50)),
 			       HRTIMER_MODE_REL);
 }
 
@@ -330,11 +332,13 @@ void msm_devfreq_active(struct msm_gpu *gpu)
 	/*
 	 * If we've been idle for a significant fraction of a polling
 	 * interval, then we won't meet the threshold of busyness for
-	 * the governor to ramp up the freq.. so give some boost
+	 * the governor to ramp up the freq.. so give some boost.
+	 * Keep at least a 50ms idle threshold so 60/90Hz frame pacing
+	 * does not repeatedly re-trigger 2x boost while boost_work is
+	 * still active.
 	 */
-	if (idle_time > msm_devfreq_profile.polling_ms) {
+	if (idle_time > max_t(unsigned int, msm_devfreq_profile.polling_ms, 50))
 		msm_devfreq_boost(gpu, 2);
-	}
 }
 
 
