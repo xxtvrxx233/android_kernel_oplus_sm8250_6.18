@@ -439,6 +439,19 @@
 		touchscreen-size-y = <19200>;
 		/* Edge-rejection sensitivity, written to FW cmd 0x42 after reset. */
 		sec_kernel_grip_para = <21000>;
+		/* Kernel-side curved-screen grip rejection (port of the 4.19
+		 * touchpanel_prevention algorithm).  Values match rivena's
+		 * 4.19 DT baseline.
+		 */
+		prevention,curved_screen;
+		prevention,curved_large_area_width = <500 500 400 3 3>;
+		prevention,large_curved_long_judge_para =
+			<7 90 30 15 15 7 4 7 5 3 3>;
+		prevention,large_curved_short_judge_para =
+			<6 90 30 0 15 7 4 7 5 2 3>;
+		prevention,grip_large_detect_time = <150>;
+		prevention,grip_down_delta_time = <150>;
+		prevention,makeup_cnt_weight = <4 1 2 2 1>;
 		status = "okay";
 	};
 };
