@@ -34,6 +34,8 @@
 #include <linux/vmalloc.h>
 #include <linux/workqueue.h>
 
+#include "samsung-s6sy792.h"
+
 #define S6SY792_READ_ONE_EVENT 0x60
 #define S6SY792_READ_ALL_EVENT 0x61
 #define S6SY792_CLEAR_EVENT_STACK 0x62
@@ -115,27 +117,6 @@ struct s6sy792_fw_chunk {
 	__le32 addr;
 	__le32 size;
 	__le32 reserved;
-};
-
-struct s6sy792 {
-	struct i2c_client *client;
-	struct input_dev *input;
-	struct touchscreen_properties prop;
-	struct gpio_desc *reset;
-	struct regulator_bulk_data supplies[2]; /* vdd (2.8 V), vio (1.8 V) */
-	bool powered_down;
-	bool suspended;
-	bool stopping;
-	bool irq_stopped;
-	u8 boot_ver[2];
-	u8 event[S6SY792_EVENT_SIZE];
-	u8 events[S6SY792_MAX_EVENTS][S6SY792_EVENT_SIZE];
-	struct mutex lock;
-	struct work_struct fw_work;
-	struct work_struct recover_work;
-	u32 fod_area[4]; /* x_min, x_max, y_min, y_max; zero when unused */
-	u32 kernel_grip_para;
-	u32 max_x, max_y;
 };
 
 /* Touch-to-Render CPU boost and ColorOS /proc/touchpanel/ ABI. */
@@ -357,6 +338,7 @@ static ssize_t tp_oplus_tp_direction_write(struct file *file,
 		if (ret)
 			return ret;
 	}
+	s6sy792_grip_set_direction(ts, val);
 	return count;
 }
 static const struct proc_ops tp_oplus_tp_direction_fops = {
@@ -624,6 +606,8 @@ static void s6sy792_report_events(struct s6sy792 *ts, unsigned int count)
 	bool fod_area_valid = s6sy792_fod_area_valid(ts);
 	bool fod_now = false;
 	u16 fod_x = 0, fod_y = 0;
+	struct s6sy792_grip_point points[S6SY792_MAX_CONTACTS] = { 0 };
+	int obj_attention = 0;
 
 	for (i = 0; i <= count; i++) {
 		/* i == 0 is the predictive-read first event. */
@@ -646,25 +630,48 @@ static void s6sy792_report_events(struct s6sy792 *ts, unsigned int count)
 		x = e[1] | (e[2] << 8);
 		y = e[3] | (e[4] << 8);
 		active[id] = true;
-		input_mt_slot(ts->input, id);
-		input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, true);
-		touchscreen_report_pos(ts->input, &ts->prop, x, y, true);
-		g_tp_last_x = x;
-		g_tp_last_y = y;
-		if (fod_area_valid && READ_ONCE(g_tp_fp_enable) &&
-		    x >= ts->fod_area[0] && x <= ts->fod_area[1] &&
-		    y >= ts->fod_area[2] && y <= ts->fod_area[3]) {
-			fod_now = true;
-			fod_x = x;
-			fod_y = y;
-		}
+		points[id].x = x;
+		points[id].y = y;
+		points[id].status = 1; /* press/move: a real touch this frame */
+		/* bytes 9-12 carry the press/error fields the grip judge uses;
+		 * matches sec_get_touch_points(): tx_er takes yer (byte 12) and
+		 * rx_er takes xer (byte 11), the naming is cross-wise vs the
+		 * struct field order */
+		points[id].tx_press = e[9] & 0x3f;
+		points[id].rx_press = e[10] & 0x3f;
+		points[id].rx_er = e[11];
+		points[id].tx_er = e[12];
+		obj_attention |= 1 << id;
 	}
 
+	/* curved-screen grip rejection may mask points or inject held ones */
+	obj_attention = s6sy792_grip_handle(ts, obj_attention, points);
+
 	for (i = 0; i < S6SY792_MAX_CONTACTS; i++) {
-		if (active[i])
+		bool report = ((obj_attention >> i) & 0x01) && points[i].status;
+
+		if (!report && !active[i] && !((obj_attention >> i) & 0x01))
 			continue;
 		input_mt_slot(ts->input, i);
-		input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, false);
+		if (report) {
+			input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, true);
+			touchscreen_report_pos(ts->input, &ts->prop,
+					       points[i].x, points[i].y, true);
+			g_tp_last_x = points[i].x;
+			g_tp_last_y = points[i].y;
+			if (fod_area_valid && READ_ONCE(g_tp_fp_enable) &&
+			    points[i].x >= ts->fod_area[0] &&
+			    points[i].x <= ts->fod_area[1] &&
+			    points[i].y >= ts->fod_area[2] &&
+			    points[i].y <= ts->fod_area[3]) {
+				fod_now = true;
+				fod_x = points[i].x;
+				fod_y = points[i].y;
+			}
+		} else {
+			input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, false);
+			active[i] = false;
+		}
 	}
 	input_mt_sync_frame(ts->input);
 	input_sync(ts->input);
@@ -1306,6 +1313,7 @@ static int s6sy792_probe(struct i2c_client *client)
 
 	WRITE_ONCE(g_s6sy792, ts);
 	s6sy792_tp_proc_init();
+	s6sy792_grip_init(ts, g_tp_proc_dir);
 
 	/* Fire-and-forget firmware check; the IRQ already works while it runs. */
 	schedule_work(&ts->fw_work);
@@ -1320,6 +1328,7 @@ static void s6sy792_remove(struct i2c_client *client)
 	struct s6sy792 *ts = i2c_get_clientdata(client);
 	int i;
 
+	s6sy792_grip_destroy(ts);
 	if (g_tp_proc_dir) {
 		proc_remove(g_tp_proc_dir);
 		g_tp_proc_dir = NULL;
