@@ -4924,6 +4924,18 @@ int dwc3_gadget_suspend(struct dwc3 *dwc)
 {
 	int ret;
 
+	/*
+	 * Do not soft-disconnect a gadget that is still attached to a host
+	 * during system suspend. Tearing down the active connection notifies
+	 * the gadget driver, which can wake up userspace and abort the suspend
+	 * attempt, and the following reconnect/re-enumeration then repeats the
+	 * same cycle on every suspend try. Report -EBUSY so the PM core aborts
+	 * the suspend instead, consistent with the runtime PM policy for
+	 * connected gadgets.
+	 */
+	if (dwc->connected && dwc->gadget_driver)
+		return -EBUSY;
+
 	ret = dwc3_gadget_soft_disconnect(dwc);
 	/*
 	 * Attempt to reset the controller's state. Likely no
