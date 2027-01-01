@@ -3,28 +3,30 @@
 #define _OPLUS_SA_SCENE_H
 
 #include <linux/errno.h>
+#include <linux/limits.h>
 #include <linux/types.h>
 
 /*
- * Bits 0..6: launch, slide, camera, animation start, animation, input,
- * and launcher SI. Bit 7 selects addition instead of removal.
+ * Bits 0..6 and 8..31 select OPLUS scheduler assist scenes (launch, slide,
+ * camera, animation start, animation, input, launcher SI, and extended
+ * ColorOS 16/17 scenes). Bit 7 selects addition instead of removal.
  */
 #define OPLUS_SA_SCENE_SET		(1U << 7)
-#define OPLUS_SA_SCENE_MASK		(OPLUS_SA_SCENE_SET - 1)
-#define OPLUS_SA_SCENE_INPUT_MAX	(OPLUS_SA_SCENE_SET | OPLUS_SA_SCENE_MASK)
-#define OPLUS_SA_SCENE_INPUT_LEN	4
+#define OPLUS_SA_SCENE_MASK		(~OPLUS_SA_SCENE_SET)
+#define OPLUS_SA_SCENE_INPUT_MAX	U32_MAX
+#define OPLUS_SA_SCENE_INPUT_LEN	12
 
-/* Parse a decimal value with an optional final newline. */
+/* Parse a decimal u32 value with an optional final newline. */
 static inline int oplus_sa_scene_parse(const char *buf, size_t len, u32 *value)
 {
 	size_t i;
-	u32 parsed = 0;
+	u64 parsed = 0;
 
 	if (!buf || !value || !len || len > OPLUS_SA_SCENE_INPUT_LEN)
 		return -EINVAL;
 	if (buf[len - 1] == '\n')
 		len--;
-	if (!len || len > 3)
+	if (!len || len > 10)
 		return -EINVAL;
 
 	for (i = 0; i < len; i++) {
@@ -34,7 +36,7 @@ static inline int oplus_sa_scene_parse(const char *buf, size_t len, u32 *value)
 		if (parsed > OPLUS_SA_SCENE_INPUT_MAX)
 			return -ERANGE;
 	}
-	*value = parsed;
+	*value = (u32)parsed;
 	return 0;
 }
 

@@ -916,6 +916,14 @@ static int mdm_rproc_shutdown(struct rproc *rproc)
 			}
 			mdm_drv->mode = PWR_OFF;
 		} else {
+			/*
+			 * Disable modem IRQs and clear mdm->ready before
+			 * waiting for MDM2AP_STATUS to drop so controlled
+			 * crash shutdown does not emit a spurious
+			 * ESOC_UNEXPECTED_RESET event.
+			 */
+			mdm_disable_irqs(mdm);
+			mdm->ready = false;
 			esoc_clink_queue_request(ESOC_REQ_CRASH_SHUTDOWN, esoc_clink);
 			mdm_wait_for_status_low(mdm, false);
 			if (mdm_dbg_stall_cmd(ESOC_PREPARE_DEBUG)) {

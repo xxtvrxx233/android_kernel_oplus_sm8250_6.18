@@ -6,8 +6,9 @@
 
 static void scene_parse_valid(struct kunit *test)
 {
-	char buf[6];
-	unsigned int n;
+	static const u32 extended[] = { 256, 384, 512, 640, 1024, 1152, U32_MAX };
+	char buf[16];
+	unsigned int n, i;
 	u32 input;
 	int len;
 
@@ -17,6 +18,14 @@ static void scene_parse_valid(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, input, n);
 		KUNIT_ASSERT_EQ(test, oplus_sa_scene_parse(buf, len - 1, &input), 0);
 		KUNIT_EXPECT_EQ(test, input, n);
+	}
+
+	for (i = 0; i < ARRAY_SIZE(extended); i++) {
+		len = scnprintf(buf, sizeof(buf), "%u\n", extended[i]);
+		KUNIT_ASSERT_EQ(test, oplus_sa_scene_parse(buf, len, &input), 0);
+		KUNIT_EXPECT_EQ(test, input, extended[i]);
+		KUNIT_ASSERT_EQ(test, oplus_sa_scene_parse(buf, len - 1, &input), 0);
+		KUNIT_EXPECT_EQ(test, input, extended[i]);
 	}
 }
 
@@ -34,10 +43,10 @@ static void scene_parse_invalid(struct kunit *test)
 		{ "1\n2", 3, -EINVAL },
 		{ "1\n\n", 3, -EINVAL },
 		{ "1x", 2, -EINVAL },
-		{ "256", 3, -ERANGE },
-		{ "999\n", 4, -ERANGE },
-		{ "0123", 4, -EINVAL },
-		{ "12345", 5, -EINVAL },
+		{ "4294967296", 10, -ERANGE },
+		{ "9999999999\n", 11, -ERANGE },
+		{ "12345678901", 11, -EINVAL },
+		{ "1234567890123", 13, -EINVAL },
 	};
 	unsigned int i;
 
@@ -53,8 +62,8 @@ static void scene_parse_invalid(struct kunit *test)
 
 static void scene_transitions(struct kunit *test)
 {
-	static const u32 commands[] = { 129, 130, 1, 130, 128, 0, 255, 127 };
-	static const u32 expected[] = { 1, 3, 2, 2, 2, 0, 127, 0 };
+	static const u32 commands[] = { 129, 130, 1, 130, 128, 384, 256, 0, 255, 127 };
+	static const u32 expected[] = { 1, 3, 2, 2, 2, 258, 2, 0, 127, 0 };
 	u32 scene = 0;
 	unsigned int i;
 

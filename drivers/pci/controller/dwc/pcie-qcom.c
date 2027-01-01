@@ -340,6 +340,7 @@ struct qcom_pcie {
 	bool suspended;
 	bool link_down_suspend;
 	bool use_pm_opp;
+	bool pipe_clk_enabled;
 };
 
 #define to_qcom_pcie(x)		dev_get_drvdata((x)->dev)
@@ -1114,6 +1115,100 @@ static int qcom_pcie_get_resources_2_7_0(struct qcom_pcie *pcie)
 	return 0;
 }
 
+static int qcom_pcie_init_2_7_0(struct qcom_pcie *pcie);
+static void qcom_pcie_deinit_2_7_0(struct qcom_pcie *pcie);
+
+static int qcom_pcie_2_7_0_core_clks_enable(struct qcom_pcie *pcie)
+{
+	struct qcom_pcie_resources_2_7_0 *res = &pcie->res.v2_7_0;
+	int i, ret;
+
+	if (!qcom_pcie_is_sm8250(pcie))
+		return clk_bulk_prepare_enable(res->num_clks, res->clks);
+
+	/*
+	 * On SM8250, keep the controller's "pipe" clock disabled until after
+	 * QMP PHY power-on so gcc_pcie_X_pipe_clk_src stays muxed to XO
+	 * across BCR reset and PHY initialization (matching 5.15).
+	 */
+	for (i = 0; i < res->num_clks; i++) {
+		if (res->clks[i].id && !strcmp(res->clks[i].id, "pipe"))
+			continue;
+		ret = clk_prepare_enable(res->clks[i].clk);
+		if (ret) {
+			while (--i >= 0) {
+				if (res->clks[i].id &&
+				    !strcmp(res->clks[i].id, "pipe"))
+					continue;
+				clk_disable_unprepare(res->clks[i].clk);
+			}
+			return ret;
+		}
+	}
+
+	return 0;
+}
+
+static int qcom_pcie_sm8250_pipe_clk_enable(struct qcom_pcie *pcie)
+{
+	struct qcom_pcie_resources_2_7_0 *res = &pcie->res.v2_7_0;
+	int i, ret;
+
+	if (!qcom_pcie_is_sm8250(pcie) ||
+	    pcie->cfg->ops->init != qcom_pcie_init_2_7_0 ||
+	    pcie->pipe_clk_enabled)
+		return 0;
+
+	for (i = 0; i < res->num_clks; i++) {
+		if (res->clks[i].id && !strcmp(res->clks[i].id, "pipe")) {
+			ret = clk_prepare_enable(res->clks[i].clk);
+			if (ret)
+				return ret;
+			pcie->pipe_clk_enabled = true;
+			break;
+		}
+	}
+
+	return 0;
+}
+
+static void qcom_pcie_sm8250_pipe_clk_disable(struct qcom_pcie *pcie)
+{
+	struct qcom_pcie_resources_2_7_0 *res = &pcie->res.v2_7_0;
+	int i;
+
+	if (!qcom_pcie_is_sm8250(pcie) ||
+	    pcie->cfg->ops->deinit != qcom_pcie_deinit_2_7_0 ||
+	    !pcie->pipe_clk_enabled)
+		return;
+
+	for (i = 0; i < res->num_clks; i++) {
+		if (res->clks[i].id && !strcmp(res->clks[i].id, "pipe")) {
+			clk_disable_unprepare(res->clks[i].clk);
+			pcie->pipe_clk_enabled = false;
+			break;
+		}
+	}
+}
+
+static void qcom_pcie_2_7_0_core_clks_disable(struct qcom_pcie *pcie)
+{
+	struct qcom_pcie_resources_2_7_0 *res = &pcie->res.v2_7_0;
+	int i;
+
+	if (!qcom_pcie_is_sm8250(pcie)) {
+		clk_bulk_disable_unprepare(res->num_clks, res->clks);
+		return;
+	}
+
+	qcom_pcie_sm8250_pipe_clk_disable(pcie);
+	for (i = res->num_clks - 1; i >= 0; i--) {
+		if (res->clks[i].id && !strcmp(res->clks[i].id, "pipe"))
+			continue;
+		clk_disable_unprepare(res->clks[i].clk);
+	}
+}
+
 static int qcom_pcie_init_2_7_0(struct qcom_pcie *pcie)
 {
 	struct qcom_pcie_resources_2_7_0 *res = &pcie->res.v2_7_0;
@@ -1135,7 +1230,7 @@ static int qcom_pcie_init_2_7_0(struct qcom_pcie *pcie)
 		goto err_disable_regulators;
 	}
 
-	ret = clk_bulk_prepare_enable(res->num_clks, res->clks);
+	ret = qcom_pcie_2_7_0_core_clks_enable(pcie);
 	if (ret < 0)
 		goto err_disable_regulators;
 
@@ -1191,7 +1286,7 @@ static int qcom_pcie_init_2_7_0(struct qcom_pcie *pcie)
 
 	return 0;
 err_disable_clocks:
-	clk_bulk_disable_unprepare(res->num_clks, res->clks);
+	qcom_pcie_2_7_0_core_clks_disable(pcie);
 err_disable_regulators:
 	regulator_bulk_disable(ARRAY_SIZE(res->supplies), res->supplies);
 
@@ -1254,7 +1349,7 @@ static void qcom_pcie_deinit_2_7_0(struct qcom_pcie *pcie)
 {
 	struct qcom_pcie_resources_2_7_0 *res = &pcie->res.v2_7_0;
 
-	clk_bulk_disable_unprepare(res->num_clks, res->clks);
+	qcom_pcie_2_7_0_core_clks_disable(pcie);
 
 	regulator_bulk_disable(ARRAY_SIZE(res->supplies), res->supplies);
 }
@@ -1550,6 +1645,10 @@ static int qcom_pcie_host_init_common(struct dw_pcie_rp *pp, bool fast_perst,
 	if (ret)
 		goto err_deinit;
 
+	ret = qcom_pcie_sm8250_pipe_clk_enable(pcie);
+	if (ret)
+		goto err_disable_phy;
+
 	if (pcie->cfg->ops->post_init) {
 		ret = pcie->cfg->ops->post_init(pcie);
 		if (ret)
@@ -1576,6 +1675,7 @@ static int qcom_pcie_host_init_common(struct dw_pcie_rp *pp, bool fast_perst,
 err_assert_reset:
 	qcom_ep_reset_assert(pcie);
 err_disable_phy:
+	qcom_pcie_sm8250_pipe_clk_disable(pcie);
 	qcom_pcie_phy_power_off(pcie);
 err_deinit:
 	pcie->cfg->ops->deinit(pcie);
@@ -1594,6 +1694,7 @@ static void qcom_pcie_host_deinit(struct dw_pcie_rp *pp)
 	struct qcom_pcie *pcie = to_qcom_pcie(pci);
 
 	qcom_ep_reset_assert(pcie);
+	qcom_pcie_sm8250_pipe_clk_disable(pcie);
 	qcom_pcie_phy_power_off(pcie);
 	pcie->cfg->ops->deinit(pcie);
 }
@@ -2519,6 +2620,7 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
 		WRITE_ONCE(pci->cfg_access_disabled, true);
 		smp_wmb();
 
+		qcom_pcie_sm8250_pipe_clk_disable(pcie);
 		qcom_pcie_phy_power_off(pcie);
 		pcie->cfg->ops->deinit(pcie);
 		WRITE_ONCE(pcie->suspended, true);
@@ -2918,12 +3020,10 @@ int qcom_pcie_rc_suspend(struct pci_dev *ep_pdev, bool link_down)
 	 */
 	qcom_ep_reset_assert(pcie);
 
-	if (!qcom_pcie_is_sm8250_rc2_compat(pcie)) {
-		val = readl(pcie->parf + PARF_LTSSM);
-		val &= ~LTSSM_EN;
-		writel(val, pcie->parf + PARF_LTSSM);
-		wmb();
-	}
+	val = readl(pcie->parf + PARF_LTSSM);
+	val &= ~LTSSM_EN;
+	writel(val, pcie->parf + PARF_LTSSM);
+	wmb();
 
 	/* Switch CLKREQ# pin to GPIO pull-up sleep state (matches 5.15) */
 	pinctrl_pm_select_sleep_state(pci->dev);
@@ -2937,6 +3037,7 @@ int qcom_pcie_rc_suspend(struct pci_dev *ep_pdev, bool link_down)
 	WRITE_ONCE(pci->cfg_access_disabled, true);
 	smp_wmb();
 
+	qcom_pcie_sm8250_pipe_clk_disable(pcie);
 	qcom_pcie_phy_power_off(pcie);
 	if (qcom_pcie_is_sm8250(pcie) &&
 	    pcie->cfg->ops->deinit == qcom_pcie_deinit_2_7_0 &&
@@ -3189,16 +3290,15 @@ err_deinit:
 	WRITE_ONCE(pci->cfg_access_disabled, true);
 	smp_wmb();
 	qcom_ep_reset_assert(pcie);
-	if (!qcom_pcie_is_sm8250_rc2_compat(pcie)) {
-		val = readl(pcie->parf + PARF_LTSSM);
-		val &= ~LTSSM_EN;
-		writel(val, pcie->parf + PARF_LTSSM);
-		/* Ensure LTSSM disable completes before sleep pinctrl. */
-		wmb();
-	}
+	val = readl(pcie->parf + PARF_LTSSM);
+	val &= ~LTSSM_EN;
+	writel(val, pcie->parf + PARF_LTSSM);
+	/* Ensure LTSSM disable completes before sleep pinctrl. */
+	wmb();
 	pinctrl_pm_select_sleep_state(pci->dev);
 	writel(readl(pcie->parf + PARF_PHY_CTRL) | PHY_TEST_PWR_DOWN,
 	       pcie->parf + PARF_PHY_CTRL);
+	qcom_pcie_sm8250_pipe_clk_disable(pcie);
 	qcom_pcie_phy_power_off(pcie);
 	if (qcom_pcie_is_sm8250(pcie) &&
 	    pcie->cfg->ops->deinit == qcom_pcie_deinit_2_7_0 &&

@@ -94,6 +94,7 @@ static struct kmem_cache *tfa98xx_cache = NULL;  /* Memory pool used for DSP mes
 /* Mutex protected data */
 static DEFINE_MUTEX(tfa98xx_mutex);
 static LIST_HEAD(tfa98xx_device_list);
+static struct tfa98xx *tfa98xx_ctl_owner;
 static int tfa98xx_device_count = 0;
 static int tfa98xx_sync_count = 0;
 static LIST_HEAD(profile_list);        /* list of user selectable profiles */
@@ -4563,25 +4564,41 @@ static int tfa98xx_probe(struct snd_soc_component *component)
 #endif
 	tfa98xx_add_widgets(tfa98xx);
 
-	#ifdef OPLUS_ARCH_EXTENDS
-	snd_soc_add_component_controls(tfa98xx->component,
-		tfa98xx_snd_controls, ARRAY_SIZE(tfa98xx_snd_controls));
-	#endif /* OPLUS_ARCH_EXTENDS */
+	/*
+	 * Register card-wide unprefixed OPLUS controls once across dual-amp
+	 * setups so the secondary codec does not hit -EBUSY (-16) collisions.
+	 */
+	mutex_lock(&tfa98xx_mutex);
+	if (!tfa98xx_ctl_owner) {
+		tfa98xx_ctl_owner = tfa98xx;
+		mutex_unlock(&tfa98xx_mutex);
 
-	#ifdef OPLUS_ARCH_EXTENDS
-	snd_soc_add_component_controls(tfa98xx->component,
-			ftm_spk_rev_controls, ARRAY_SIZE(ftm_spk_rev_controls));
-	#endif /* OPLUS_ARCH_EXTENDS */
+		#ifdef OPLUS_ARCH_EXTENDS
+		snd_soc_add_component_controls(tfa98xx->component,
+					       tfa98xx_snd_controls,
+					       ARRAY_SIZE(tfa98xx_snd_controls));
+		#endif /* OPLUS_ARCH_EXTENDS */
 
-	#ifdef OPLUS_FEATURE_SPEAKER_MUTE
-	snd_soc_add_component_controls(tfa98xx->component,
-		tfa98xx_snd_control_spk_mute, ARRAY_SIZE(tfa98xx_snd_control_spk_mute));
-	#endif /* OPLUS_FEATURE_SPEAKER_MUTE */
+		#ifdef OPLUS_ARCH_EXTENDS
+		snd_soc_add_component_controls(tfa98xx->component,
+					       ftm_spk_rev_controls,
+					       ARRAY_SIZE(ftm_spk_rev_controls));
+		#endif /* OPLUS_ARCH_EXTENDS */
 
-	#ifdef OPLUS_FEATURE_FADE_IN
-	snd_soc_add_component_controls(tfa98xx->component,
-		tfadsp_volume_controls, ARRAY_SIZE(tfadsp_volume_controls));
-	#endif /* OPLUS_FEATURE_FADE_IN */
+		#ifdef OPLUS_FEATURE_SPEAKER_MUTE
+		snd_soc_add_component_controls(tfa98xx->component,
+					       tfa98xx_snd_control_spk_mute,
+					       ARRAY_SIZE(tfa98xx_snd_control_spk_mute));
+		#endif /* OPLUS_FEATURE_SPEAKER_MUTE */
+
+		#ifdef OPLUS_FEATURE_FADE_IN
+		snd_soc_add_component_controls(tfa98xx->component,
+					       tfadsp_volume_controls,
+					       ARRAY_SIZE(tfadsp_volume_controls));
+		#endif /* OPLUS_FEATURE_FADE_IN */
+	} else {
+		mutex_unlock(&tfa98xx_mutex);
+	}
 
 #if IS_ENABLED(CONFIG_OPLUS_FEATURE_MM_FEEDBACK)
 	oplus_tfa98xx_feedback_init(tfa98xx, &tfa98xx_mutex, tfa98xx_device_count);
@@ -4601,6 +4618,11 @@ static void tfa98xx_remove(struct snd_soc_component *component)
 {
 	struct tfa98xx *tfa98xx = snd_soc_component_get_drvdata(component);
 	pr_debug("\n");
+
+	mutex_lock(&tfa98xx_mutex);
+	if (tfa98xx_ctl_owner == tfa98xx)
+		tfa98xx_ctl_owner = NULL;
+	mutex_unlock(&tfa98xx_mutex);
 
 	tfa98xx_interrupt_enable(tfa98xx, false);
 
