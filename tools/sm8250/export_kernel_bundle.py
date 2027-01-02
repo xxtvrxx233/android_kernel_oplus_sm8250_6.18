@@ -12,7 +12,7 @@ compatible with ~/coloros_port/portkit/lib/vendor_kernel_gate.py:
   ├── dtbo.img            (only when --dtbo is supplied; default dtbo.mode=stock)
   ├── vmlinux.symvers     (optional; recommended for full symbol check)
   └── vendor/
-      ├── bin/vendor_modprobe.sh
+      ├── bin/vendor_modprobe_618.sh
       ├── etc/init/init.sm8250-6.18.rc
       └── lib/modules/6.18/
           ├── msm-vidc.ko
@@ -42,11 +42,20 @@ from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parents[1]
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from pack_boot import VENDOR_DLKM_FSTAB_NAME, has_valid_vendor_dlkm_fstab_entry  # noqa: E402
+
 DEFAULT_KSRC = REPO_ROOT
 DEFAULT_KDIR = REPO_ROOT / "out"
 DEFAULT_MODULES_DIR = REPO_ROOT / "out/vendor-modules-618"
 DEFAULT_VENDOR_RC = REPO_ROOT / "boards/common/vendor_618/etc/init/init.sm8250-6.18.rc"
-DEFAULT_VENDOR_MODPROBE = REPO_ROOT / "boards/common/vendor_618/bin/vendor_modprobe.sh"
+DEFAULT_VENDOR_MODPROBE = REPO_ROOT / "boards/common/vendor_618/bin/vendor_modprobe_618.sh"
+# rivena's fork-deployed vendor files use vendor_modprobe.sh and load DLKMs from
+# the artificial /vendor_dlkm partition; the tracked rc is synced with them.
+RIVENA_BOARD = "rivena"
+RIVENA_VENDOR_MODPROBE = REPO_ROOT / "boards/common/vendor_618/bin/vendor_modprobe.sh"
 
 SCHEMA_VERSION = 1
 SERIES = "6.18"
@@ -73,6 +82,7 @@ def _load_board_to_device() -> dict[str, dict[str, Any]]:
         out[board] = {
             "device": info.get("bundle_device") or info["device_model"],
             "project_id": int(info["project_id"]),
+            "ab_slots": bool(info.get("ab_slots")),
             "soc": "SM8250",
         }
     return out
@@ -149,7 +159,12 @@ def _compute_boot_id(
     return digest.digest() + b"\x00" * 12
 
 
-def _inspect_boot_image(path: Path, expected_variant: str) -> tuple[dict[str, Any], list[str]]:
+def _inspect_boot_image(
+    path: Path,
+    expected_variant: str,
+    *,
+    expected_slotselect: bool | None = None,
+) -> tuple[dict[str, Any], list[str]]:
     if path.is_symlink() or not path.is_file():
         raise BundleError(f"boot_{expected_variant} missing or symlink: {path}")
     blob = path.read_bytes()
@@ -184,8 +199,6 @@ def _inspect_boot_image(path: Path, expected_variant: str) -> tuple[dict[str, An
     cmdline = (
         blob[64:576].split(b"\x00", 1)[0] + blob[608:1632].split(b"\x00", 1)[0]
     ).decode("ascii", errors="replace").strip()
-    if "bootconfig" not in cmdline.split():
-        raise BundleError(f"boot_{expected_variant} cmdline missing 'bootconfig' token")
 
     ramdisk = secs["ramdisk"]
     if ramdisk[:2] != b"\x1f\x8b":
@@ -193,20 +206,30 @@ def _inspect_boot_image(path: Path, expected_variant: str) -> tuple[dict[str, An
     dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
     cpio_blob = dec.decompress(ramdisk)
     footer = dec.unused_data
-    if not footer.endswith(b"#BOOTCONFIG\n") or len(footer) < 20:
-        raise BundleError(f"boot_{expected_variant} missing #BOOTCONFIG trailer")
-    idx = len(footer) - 12
-    bc_sz, bc_csum = struct.unpack_from("<II", footer, idx - 8)
-    start = idx - 8 - bc_sz
-    if start < 0 or start > 3 or footer[:start] != (b"\x00" * start):
+    has_bc_token = "bootconfig" in cmdline.split()
+    has_bc_footer = len(footer) > 0
+    if has_bc_token != has_bc_footer:
         raise BundleError(
-            f"boot_{expected_variant} malformed #BOOTCONFIG trailer layout "
-            f"(len={len(footer)}, bc_size={bc_sz}, start={start})"
+            f"boot_{expected_variant} inconsistent bootconfig state "
+            f"(cmdline_token={has_bc_token}, footer_bytes={len(footer)})"
         )
-    if (sum(footer[start : idx - 8]) & 0xFFFFFFFF) != bc_csum:
-        raise BundleError(f"boot_{expected_variant} #BOOTCONFIG trailer checksum mismatch")
+    if has_bc_token:
+        if not footer.endswith(b"#BOOTCONFIG\n") or len(footer) < 20:
+            raise BundleError(f"boot_{expected_variant} missing #BOOTCONFIG trailer")
+        idx = len(footer) - 12
+        bc_sz, bc_csum = struct.unpack_from("<II", footer, idx - 8)
+        start = idx - 8 - bc_sz
+        if start < 0 or start > 3 or footer[:start] != (b"\x00" * start):
+            raise BundleError(
+                f"boot_{expected_variant} malformed #BOOTCONFIG trailer layout "
+                f"(len={len(footer)}, bc_size={bc_sz}, start={start})"
+            )
+        if (sum(footer[start : idx - 8]) & 0xFFFFFFFF) != bc_csum:
+            raise BundleError(f"boot_{expected_variant} #BOOTCONFIG trailer checksum mismatch")
+    bootconfig_required = has_bc_token
 
     names: set[str] = set()
+    vendor_dlkm_fstab = False
     pos, total = 0, len(cpio_blob)
     while pos + 110 <= total:
         cmagic = cpio_blob[pos : pos + 6]
@@ -217,9 +240,20 @@ def _inspect_boot_image(path: Path, expected_variant: str) -> tuple[dict[str, An
         nstart = pos + 110
         nm = cpio_blob[nstart : nstart + nsize - 1]
         dstart = _align(nstart + nsize, 4)
+        edata = cpio_blob[dstart : dstart + fsize]
         pos = _align(dstart + fsize, 4)
         if nm == CPIO_TRAILER:
             break
+        if nm == VENDOR_DLKM_FSTAB_NAME:
+            try:
+                vendor_dlkm_fstab, _vinfo = has_valid_vendor_dlkm_fstab_entry(
+                    edata.decode("utf-8", errors="replace"),
+                    expected_slotselect=expected_slotselect,
+                )
+            except ValueError as exc:
+                raise BundleError(
+                    f"boot_{expected_variant} invalid fstab.qcom /vendor_dlkm entry: {exc}"
+                ) from exc
         names.add(nm.decode("utf-8", errors="replace"))
 
     stale_kos = sorted(n for n in names if n.startswith("lib/modules/") and n.endswith(".ko"))
@@ -240,12 +274,20 @@ def _inspect_boot_image(path: Path, expected_variant: str) -> tuple[dict[str, An
         ksu_mode = "lkm" if (has_ksu and has_init_real) else "none"
 
     warnings: list[str] = []
-    if "androidboot.vbmeta.device_state=unlocked" not in cmdline.split():
+    cmd_toks = cmdline.split()
+    kbytes = secs["kernel"]
+    if (
+        "androidboot.vbmeta.device_state=unlocked" not in cmd_toks
+        and b"androidboot.vbmeta.device_state=unlocked" not in kbytes
+    ):
         warnings.append(
             f"boot_{expected_variant} cmdline lacks androidboot.vbmeta.device_state=unlocked "
             "(without KSU resetprop, Goodix calibration on unlocked devices requires it in cmdline)"
         )
-    if "androidboot.sm8250_kernel=6.18" not in cmdline.split():
+    if (
+        "androidboot.sm8250_kernel=6.18" not in cmd_toks
+        and b"androidboot.sm8250_kernel=6.18" not in kbytes
+    ):
         warnings.append(
             f"boot_{expected_variant} cmdline lacks androidboot.sm8250_kernel=6.18 "
             "(init.sm8250-6.18.rc property triggers for stopping vendor.qrtr-ns and sensor discovery require it)"
@@ -260,9 +302,10 @@ def _inspect_boot_image(path: Path, expected_variant: str) -> tuple[dict[str, An
         "sha256": sha256_file(path),
         "size": len(blob),
         "header_version": 2,
-        "bootconfig_required": True,
+        "bootconfig_required": bootconfig_required,
         "ramdisk_modules_dir": "",
         "ksu_mode": ksu_mode,
+        "vendor_dlkm_fstab": vendor_dlkm_fstab,
     }
     return info, warnings
 
@@ -380,114 +423,76 @@ def _strip_debug_bytes(llvm_strip: str, blob: bytes, name: str) -> bytes:
 def _generate_modprobe_script() -> bytes:
     return (
         "#!/vendor/bin/sh\n"
-        "# Route 6.18 module loads to the isolated 6.18 tree. Keep 4.19 unchanged.\n"
+        "# Strictly gate Linux 6.18 module loading; safe no-op on 5.15 / 4.19.\n"
         "read -r linux label release rest < /proc/version || exit 1\n"
-        'case "$release" in\n'
-        "    6.18.*) ;;\n"
-        "    *)\n"
-        '        case "${1:-}" in\n'
-        "            --load-early|--load-late) exit 0 ;;\n"
-        "        esac\n"
+        'case "$linux $label $release" in\n'
+        "    'Linux version 6.18.'*)\n"
+        '        if [ "$1" = "--from-load" ] && [ -n "$2" ]; then\n'
+        '            dir="$2"\n'
+        "            shift 2\n"
+        '            if [ -r "$dir/modules.load" ]; then\n'
+        '                mods=""\n'
+        '                while IFS= read -r line || [ -n "$line" ]; do\n'
+        '                    case "$line" in\n'
+        '                        ""|\\#*) continue ;;\n'
+        "                    esac\n"
+        '                    line="${line%.ko}"\n'
+        '                    mods="$mods $line"\n'
+        '                done < "$dir/modules.load"\n'
+        '                if [ -n "$mods" ]; then\n'
+        '                    exec /vendor/bin/modprobe -a -d "$dir" $mods\n'
+        "                fi\n"
+        "            fi\n"
+        '            [ "$#" -gt 0 ] && exec /vendor/bin/modprobe -a -d "$dir" "$@"\n'
+        "            exit 0\n"
+        "        fi\n"
+        '        if [ "$1" = "--if-present" ] && [ -n "$2" ] && [ -n "$3" ]; then\n'
+        '            dir="$2"\n'
+        '            mod="$3"\n'
+        "            shift 3\n"
+        '            [ -f "$dir/$mod.ko" ] || exit 0\n'
+        '            exec /vendor/bin/modprobe -a -d "$dir" "$mod" "$@"\n'
+        "        fi\n"
         '        exec /vendor/bin/modprobe "$@"\n'
         "        ;;\n"
         "esac\n"
-        "\n"
-        "moddir=/vendor_dlkm/lib/modules/6.18\n"
-        "\n"
-        "is_loaded() {\n"
-        "    mname=${1//-/_}\n"
-        '    /vendor/bin/grep -q "^${mname} " /proc/modules 2>/dev/null\n'
-        "}\n"
-        "\n"
-        "load_one() {\n"
-        '    mod="$1"\n'
-        "    name=${mod%.ko}\n"
-        '    is_loaded "$name" && return 0\n'
-        '    if /vendor/bin/modprobe -d "$moddir" "$name" >/dev/null 2>&1; then\n'
-        "        return 0\n"
-        "    fi\n"
-        "    # Fall back to direct insmod for modules not yet listed in modules.dep.\n"
-        '    /vendor/bin/insmod "$moddir/${name}.ko" 2>/dev/null\n'
-        "}\n"
-        "\n"
-        "load_all() {\n"
-        '    list=""\n'
-        '    if [ -f "$moddir/modules.load" ]; then\n'
-        "        while read -r line; do\n"
-        "            case \"$line\" in ''|'#'*) continue ;; esac\n"
-        '            list="$list $line"\n'
-        '        done < "$moddir/modules.load"\n'
-        "    fi\n"
-        '    if [ -z "$list" ]; then\n'
-        '        for path in "$moddir"/*.ko; do\n'
-        '            [ -f "$path" ] || continue\n'
-        "            name=${path##*/}\n"
-        '            list="$list $name"\n'
-        "        done\n"
-        "    fi\n"
-        '    [ -n "$list" ] || exit 0\n'
-        "    rc=0\n"
-        "    for mod in $list; do\n"
-        '        load_one "$mod" || rc=1\n'
-        "    done\n"
-        '    exit "$rc"\n'
-        "}\n"
-        "\n"
-        'case "${1:-}" in\n'
-        "    --load-early|--load-late)\n"
-        "        shift\n"
-        '        if [ "$#" -gt 0 ]; then\n'
-        "            rc=0\n"
-        '            for m in "$@"; do\n'
-        '                load_one "$m" || rc=1\n'
-        "            done\n"
-        '            exit "$rc"\n'
-        "        fi\n"
-        "        load_all\n"
-        "        ;;\n"
-        "    *)\n"
-        "        # Stock 4.19 module names must never fall through to the flat tree.\n"
-        "        exit 0\n"
-        "        ;;\n"
-        "esac\n"
+        "exit 0\n"
     ).encode("utf-8")
 
 
 def _generate_init_rc(mod_names: list[str]) -> bytes:
-    # mod_names are module stems without .ko (e.g. msm-vidc camera)
-    if "oplus_bsp_midas" in mod_names:
-        # ODM assigns device ownership on post-fs-data. Publish both nodes
-        # during post-fs without moving the camera or video drivers earlier.
-        early = (
-            "service sm8250_618_midas /vendor/bin/vendor_modprobe.sh "
-            "--load-early oplus_bsp_midas\n"
-            "    disabled\n"
-            "    oneshot\n"
-            "    seclabel u:r:vendor_modprobe:s0\n\n"
-            "on post-fs\n"
-            "    exec_start sm8250_618_midas\n\n"
-        ).encode("utf-8")
-        late = [name for name in mod_names if name != "oplus_bsp_midas"]
-        return early + (_generate_init_rc(late) if late else b"")
+    fallback_args = " ".join(m for m in mod_names if m != "oplus_bsp_midas") or "msm-vidc camera oplus_bsp_task_cpustats"
     return (
         "# Native SM8250 Linux 6.18 vendor orchestration (zero KSU dependency).\n"
         "# Installed at /vendor/etc/init/init.sm8250-6.18.rc (auto-loaded by init;\n"
         "# no init.qcom.rc import required).\n"
         "#\n"
         "# Strict 6.18-only gating (100% no-op on 5.15 / 4.19):\n"
-        "#   1. /vendor/bin/vendor_modprobe.sh switches on /proc/version '6.18.*' and\n"
-        "#      loads /vendor_dlkm/lib/modules/6.18.\n"
+        "#   1. /vendor/bin/vendor_modprobe_618.sh checks /proc/version for 'Linux version 6.18.*'.\n"
         "#   2. Property triggers check ro.boot.sm8250_kernel=6.18 (bootloader_prop, readable\n"
         "#      by vendor_init per plat_property_contexts:1087 & plat_sepolicy.cil:25141),\n"
-        "#      provided by 6.18 boot cmdline 'androidboot.sm8250_kernel=6.18'.\n"
+        "#      embedded natively in 6.18 kernel CONFIG_CMDLINE 'androidboot.sm8250_kernel=6.18'.\n"
         "#   3. Goodix unlocked calibration is handled natively via kernel CONFIG_CMDLINE\n"
         "#      / boot cmdline 'androidboot.vbmeta.device_state=unlocked' (any optional\n"
         "#      userspace BL-state spoofing should run after boot_completed=1).\n"
+        "#   4. Module list is driven dynamically from /vendor/lib/modules/6.18/modules.load\n"
+        "#      (symlinked to /vendor_dlkm/lib/modules/6.18 on vendor_dlkm-layout ROMs) so\n"
+        "#      AnyKernel3 updates can add or reorder 6.18 DLKMs without modifying /vendor.\n"
         "\n"
-        "service sm8250_618_modules /vendor/bin/vendor_modprobe.sh --load-late\n"
+        f"service sm8250_618_midas /vendor/bin/vendor_modprobe_618.sh --if-present /vendor/{MODULE_SUBDIR} oplus_bsp_midas\n"
         "    disabled\n"
         "    oneshot\n"
         "    seclabel u:r:vendor_modprobe:s0\n"
+        "\n"
+        f"service sm8250_618_modules /vendor/bin/vendor_modprobe_618.sh --from-load /vendor/{MODULE_SUBDIR} {fallback_args}\n"
+        "    disabled\n"
+        "    oneshot\n"
+        "    seclabel u:r:vendor_modprobe:s0\n"
+        "\n"
+        "on post-fs\n"
+        "    # When oplus_bsp_midas.ko is present in /vendor/lib/modules/6.18, publish its\n"
+        "    # device nodes during post-fs before ODM assigns ownership on post-fs-data.\n"
+        "    exec_start sm8250_618_midas\n"
         "\n"
         "on post-fs-data\n"
         "    # Load 6.18 DLKMs before 'on boot' / class_start hal so camera & video HALs\n"
@@ -509,6 +514,13 @@ def _generate_init_rc(mod_names: list[str]) -> bytes:
         "# init.svc.* is init_service_status_prop (readable by domain per plat_sepolicy.cil:25216).\n"
         "on property:init.svc.vendor.qrtr-ns=running && property:ro.boot.sm8250_kernel=6.18\n"
         "    stop vendor.qrtr-ns\n"
+        "\n"
+        "# Keep msm-adreno-tz and kgsl-busmon at balanced 6.18 defaults after vendor\n"
+        "# post-boot completes (5.15 tuned mode writes mod_percent=200 and\n"
+        "# sampling_interval=10000, which pins GPU at 587 MHz and increases lock contention).\n"
+        "on property:vendor.post_boot.parsed=1 && property:ro.boot.sm8250_kernel=6.18\n"
+        "    write /sys/class/kgsl/kgsl-3d0/devfreq/mod_percent 100\n"
+        "    write /sys/class/devfreq/kgsl-busmon/sampling_interval 50000\n"
     ).encode("utf-8")
 
 
@@ -696,15 +708,30 @@ def verify_bundle(bundle_dir: Path, *, expected_device: str = "") -> dict[str, A
     boots = doc.get("boots") or {}
     if not boots:
         raise BundleError("boots must define at least one variant")
+    board_meta = BOARD_TO_DEVICE.get(str(doc.get("board", "")))
+    expected_slotselect = board_meta["ab_slots"] if board_meta is not None else None
     warnings: list[str] = []
     for variant, binfo in sorted(boots.items()):
         if variant not in ("noksu", "ksu", "custom"):
             raise BundleError(f"invalid boot variant: {variant!r}")
         brel = _safe_rel(binfo.get("path", ""), f"boots.{variant}.path")
-        checked, bwarns = _inspect_boot_image(bundle_dir / brel, variant)
+        checked, bwarns = _inspect_boot_image(
+            bundle_dir / brel, variant, expected_slotselect=expected_slotselect
+        )
         warnings.extend(bwarns)
         if checked["sha256"] != binfo.get("sha256") or checked["size"] != binfo.get("size"):
             raise BundleError(f"boot_{variant} size or SHA-256 mismatch vs manifest")
+        manifest_bc_req = bool(binfo.get("bootconfig_required", True))
+        if checked["bootconfig_required"] != manifest_bc_req:
+            raise BundleError(
+                f"boot_{variant} bootconfig_required mismatch: "
+                f"actual={checked['bootconfig_required']!r}, manifest={manifest_bc_req!r}"
+            )
+        if "vendor_dlkm_fstab" in binfo and checked["vendor_dlkm_fstab"] != bool(binfo["vendor_dlkm_fstab"]):
+            raise BundleError(
+                f"boot_{variant} vendor_dlkm_fstab mismatch: "
+                f"actual={checked['vendor_dlkm_fstab']!r}, manifest={bool(binfo['vendor_dlkm_fstab'])!r}"
+            )
 
     return {
         "ok": True,
@@ -861,14 +888,18 @@ def build_bundle(args: argparse.Namespace) -> int:
                 rt_fc=False,
             )
 
+        is_rivena = args.board == RIVENA_BOARD
+        modprobe_rel = "bin/vendor_modprobe.sh" if is_rivena else "bin/vendor_modprobe_618.sh"
         if args.vendor_modprobe:
             modprobe_bytes = Path(args.vendor_modprobe).read_bytes()
+        elif is_rivena and RIVENA_VENDOR_MODPROBE.is_file():
+            modprobe_bytes = RIVENA_VENDOR_MODPROBE.read_bytes()
         elif DEFAULT_VENDOR_MODPROBE.is_file():
             modprobe_bytes = DEFAULT_VENDOR_MODPROBE.read_bytes()
         else:
             modprobe_bytes = _generate_modprobe_script()
         emit_vendor_file(
-            "bin/vendor_modprobe.sh",
+            modprobe_rel,
             modprobe_bytes,
             uid=0,
             gid=2000,
@@ -880,7 +911,7 @@ def build_bundle(args: argparse.Namespace) -> int:
         stems = [k[:-3] for k in ordered_kos]
         if args.vendor_rc:
             rc_bytes = Path(args.vendor_rc).read_bytes()
-        elif ordered_kos == list(DEFAULT_618_MODULES) and DEFAULT_VENDOR_RC.is_file():
+        elif is_rivena and DEFAULT_VENDOR_RC.is_file():
             rc_bytes = DEFAULT_VENDOR_RC.read_bytes()
         else:
             rc_bytes = _generate_init_rc(stems)
@@ -898,7 +929,9 @@ def build_bundle(args: argparse.Namespace) -> int:
 
         boots_doc: dict[str, dict[str, Any]] = {}
         for variant, bsrc in boot_inputs:
-            binfo, bwarns = _inspect_boot_image(bsrc, variant)
+            binfo, bwarns = _inspect_boot_image(
+                bsrc, variant, expected_slotselect=board_info["ab_slots"]
+            )
             warnings.extend(bwarns)
             shutil.copy2(bsrc, stage_dir / binfo["path"])
             boots_doc[variant] = binfo
@@ -995,7 +1028,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--symvers", help="Path to vmlinux.symvers (default: <kdir>/vmlinux.symvers)")
     p.add_argument("--no-symvers", action="store_true", help="Skip bundling/checking vmlinux.symvers")
     p.add_argument("--vendor-rc", help="Override generated etc/init/init.sm8250-6.18.rc")
-    p.add_argument("--vendor-modprobe", help="Override generated bin/vendor_modprobe.sh")
+    p.add_argument("--vendor-modprobe", help="Override generated bin/vendor_modprobe_618.sh (or rivena's bin/vendor_modprobe.sh)")
     p.add_argument("--llvm-strip", help="Path to llvm-strip binary")
     p.add_argument("--strip-debug", dest="strip_debug", action="store_true", default=True,
                    help="Strip .debug* sections on staged .ko files (default: enabled)")

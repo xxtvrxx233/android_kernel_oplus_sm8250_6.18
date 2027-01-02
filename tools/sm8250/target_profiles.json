@@ -35,7 +35,10 @@
       "panel_family": "amb655x",
       "dtb_name": "qcom/sm8250-oplus-21615.dtb",
       "dts_ready": true,
-      "bundle_device": "RMX3366"
+      "bundle_device": "RMX3366",
+      "vendor_dlkm_fstypes": ["ext4", "erofs"],
+      "vendor_dlkm_avb": "none",
+      "vendor_dlkm_auto_fstab": true
     }
   },
   "family_projects": {
