@@ -49,12 +49,13 @@ kernel.printk.devkmsg = "on"
 kernel.panic = "5"
 """
 
+TARGETS_WITH_VENDOR_DLKM = {"rivena"}
 VENDOR_DLKM_FSTAB_NAME = b"fstab.qcom"
 REQUIRED_VENDOR_DLKM_BASE_FLAGS = frozenset({"wait", "logical", "first_stage_mount"})
 FORBIDDEN_VENDOR_DLKM_FLAGS = frozenset({"formattable", "nofail", "latemount"})
-VENDOR_DLKM_ALLOWED_FSTYPES = ("ext4", "erofs")
 # rivena stores 6.18 DLKMs on the fork's artificial EROFS vendor_dlkm partition;
-# both rows are kept so stock ext4 images and the EROFS modules image can mount.
+# keep both the ext4 and erofs rows so either filesystem type can mount.
+VENDOR_DLKM_REQUIRED_FSTYPES = ("ext4", "erofs")
 RIVENA_VENDOR_DLKM_OPTS = {"ext4": "ro,barrier=1,discard", "erofs": "ro"}
 
 
@@ -84,41 +85,6 @@ def target_expected_slotselect(target: str) -> bool | None:
     if info is None:
         return None
     return bool(info.get("ab_slots"))
-
-
-def target_vendor_dlkm_profile(target: str) -> dict[str, Any]:
-    """Return fork-specific vendor_dlkm fstab layout metadata for a target."""
-    info = load_target_profiles().get(target) or {}
-    fstypes = info.get("vendor_dlkm_fstypes")
-    if fstypes is None:
-        fstypes = ["ext4"]
-    if (
-        not isinstance(fstypes, list)
-        or not fstypes
-        or any(ft not in VENDOR_DLKM_ALLOWED_FSTYPES for ft in fstypes)
-        or len(set(fstypes)) != len(fstypes)
-    ):
-        raise ValueError(f"invalid vendor_dlkm_fstypes for target {target!r}: {fstypes!r}")
-    avb = info.get("vendor_dlkm_avb") or "match-vendor"
-    if avb not in ("match-vendor", "none", "avb"):
-        raise ValueError(f"invalid vendor_dlkm_avb for target {target!r}: {avb!r}")
-    return {
-        "fstypes": tuple(fstypes),
-        "avb": avb,
-        "auto_fstab": bool(info.get("vendor_dlkm_auto_fstab")),
-    }
-
-
-def target_auto_vendor_dlkm_fstab(target: str) -> bool:
-    return bool(target_vendor_dlkm_profile(target)["auto_fstab"])
-
-
-def target_vendor_dlkm_avb(target: str) -> str:
-    return str(target_vendor_dlkm_profile(target)["avb"])
-
-
-def target_vendor_dlkm_fstypes(target: str) -> tuple[str, ...]:
-    return tuple(target_vendor_dlkm_profile(target)["fstypes"])
 
 
 def validate_arm64_image(data: bytes) -> None:
@@ -282,11 +248,7 @@ def has_valid_vendor_dlkm_fstab_entry(
     *,
     expected_slotselect: bool | None = None,
 ) -> tuple[bool, dict[str, Any] | None]:
-    """Validate first-stage /vendor_dlkm fstab rows.
-
-    Accepts either one row (upstream ext4 layout) or the fork's rivena pair of
-    one ext4 row plus one erofs row with identical fs_mgr policy.
-    """
+    """Validate rivena's dual first-stage /vendor_dlkm rows (ext4 + erofs)."""
     lines = text.splitlines()
     active = _parse_fstab_active_lines(lines)
     matches = [
@@ -298,6 +260,8 @@ def has_valid_vendor_dlkm_fstab_entry(
     ]
     if not matches:
         return False, None
+    if len(matches) != len(VENDOR_DLKM_REQUIRED_FSTYPES):
+        raise ValueError("fstab must contain exactly two /vendor_dlkm rows (ext4 + erofs)")
 
     anchor_slotselect = _infer_vendor_anchor_slotselect(active)
     if expected_slotselect is not None:
@@ -318,9 +282,9 @@ def has_valid_vendor_dlkm_fstab_entry(
             raise ValueError(f"vendor_dlkm fstab src must be 'vendor_dlkm' without slot suffix, got {src!r}")
         if mnt != "/vendor_dlkm":
             raise ValueError(f"vendor_dlkm fstab mount point must be '/vendor_dlkm', got {mnt!r}")
-        if fstype not in VENDOR_DLKM_ALLOWED_FSTYPES:
+        if fstype not in VENDOR_DLKM_REQUIRED_FSTYPES:
             raise ValueError(
-                f"vendor_dlkm fstab filesystem must be one of {VENDOR_DLKM_ALLOWED_FSTYPES}, got {fstype!r}"
+                f"vendor_dlkm fstab filesystem must be one of {VENDOR_DLKM_REQUIRED_FSTYPES}, got {fstype!r}"
             )
         mnt_opts = [tok for tok in mnt_opts_raw.split(",") if tok]
         if "ro" not in mnt_opts:
@@ -333,6 +297,9 @@ def has_valid_vendor_dlkm_fstab_entry(
         forbidden = sorted(FORBIDDEN_VENDOR_DLKM_FLAGS & fs_flag_set)
         if forbidden:
             raise ValueError(f"vendor_dlkm fstab contains forbidden fs_mgr flags: {forbidden}")
+        avb_flags = _extract_avb_flags(fs_flags)
+        if avb_flags:
+            raise ValueError(f"vendor_dlkm fstab must not contain AVB flags, got {avb_flags!r}")
 
         has_slotselect = "slotselect" in fs_flag_set
         if want_slotselect is True and not has_slotselect:
@@ -347,19 +314,16 @@ def has_valid_vendor_dlkm_fstab_entry(
             "mnt_opts": mnt_opts,
             "fs_mgr_flags": fs_flags,
             "slotselect": has_slotselect,
-            "avb_flags": _extract_avb_flags(fs_flags),
+            "avb_flags": avb_flags,
         })
 
     fstypes = [info["fstype"] for info in infos]
-    if len(set(fstypes)) != len(fstypes):
-        raise ValueError("fstab contains duplicate /vendor_dlkm filesystem entries")
-    if len(fstypes) > 1:
-        if set(fstypes) != {"ext4", "erofs"}:
-            raise ValueError(f"fstab contains conflicting /vendor_dlkm filesystems: {fstypes}")
-        if len({tuple(info["fs_mgr_flags"]) for info in infos}) != 1:
-            raise ValueError("vendor_dlkm fstab rows have conflicting fs_mgr flags")
-        if len({tuple(info["avb_flags"]) for info in infos}) != 1:
-            raise ValueError("vendor_dlkm fstab rows have conflicting AVB flags")
+    if sorted(fstypes) != sorted(VENDOR_DLKM_REQUIRED_FSTYPES):
+        raise ValueError(
+            f"fstab must contain one ext4 and one erofs /vendor_dlkm row, got {fstypes}"
+        )
+    if len({tuple(info["fs_mgr_flags"]) for info in infos}) != 1:
+        raise ValueError("vendor_dlkm fstab rows have conflicting fs_mgr flags")
 
     return True, {
         **infos[0],
@@ -372,25 +336,9 @@ def has_valid_vendor_dlkm_fstab_entry(
 def patch_first_stage_fstab_vendor_dlkm(
     text: str,
     *,
-    avb_mode: str = "match-vendor",
     expected_slotselect: bool | None = None,
-    fstypes: tuple[str, ...] = ("ext4",),
 ) -> tuple[str, dict[str, Any]]:
-    """Insert first-stage /vendor_dlkm row(s) after /vendor and before /odm.
-
-    Upstream targets insert one ext4 row; the fork's rivena layout inserts both
-    an ext4 and an erofs row for the shared mount point.
-    """
-    if avb_mode not in ("match-vendor", "none", "avb"):
-        raise ValueError(f"unsupported vendor_dlkm avb_mode: {avb_mode!r}")
-    fstype_list = list(fstypes)
-    if (
-        not fstype_list
-        or any(ft not in VENDOR_DLKM_ALLOWED_FSTYPES for ft in fstype_list)
-        or len(set(fstype_list)) != len(fstype_list)
-    ):
-        raise ValueError(f"unsupported vendor_dlkm fstypes: {fstype_list!r}")
-
+    """Insert rivena's ext4+erofs /vendor_dlkm rows after /vendor and before /odm."""
     newline = "\r\n" if "\r\n" in text else "\n"
     trailing_nl = text.endswith("\n")
     lines = text.splitlines()
@@ -421,58 +369,29 @@ def patch_first_stage_fstab_vendor_dlkm(
             f"fstab /vendor slotselect={vendor_slotselect} conflicts with target slotselect={expected_slotselect}"
         )
 
-    vendor_avb_sets = {
-        tuple(_extract_avb_flags(lines[idx].split()[4].split(",")))
-        for idx in vendor_indices
-    }
-    if avb_mode == "match-vendor":
-        if len(vendor_avb_sets) != 1:
-            raise ValueError("ambiguous avb flags across /vendor fstab entries")
-        avb_flags = list(next(iter(vendor_avb_sets)))
-    elif avb_mode == "avb":
-        avb_flags = ["avb"]
-    else:
-        avb_flags = []
-
     present, existing = has_valid_vendor_dlkm_fstab_entry(
         text, expected_slotselect=vendor_slotselect
     )
     if present:
         assert existing is not None
-        if existing["avb_flags"] != avb_flags:
-            raise ValueError(
-                f"existing /vendor_dlkm fstab entry avb flags {existing['avb_flags']!r} "
-                f"conflict with requested {avb_flags!r}"
-            )
-        if sorted(existing.get("fstypes", [existing["fstype"]])) != sorted(fstype_list):
-            raise ValueError(
-                f"existing /vendor_dlkm fstab filesystems "
-                f"{existing.get('fstypes', [existing['fstype']])!r} conflict with requested {fstype_list!r}"
-            )
-        existing_indices = [n - 1 for n in existing.get("line_numbers", [existing["line_number"]])]
+        existing_indices = [n - 1 for n in existing["line_numbers"]]
         if any(idx <= max(vendor_indices) for idx in existing_indices) or (
             odm_indices and any(idx >= min(odm_indices) for idx in existing_indices)
         ):
             raise ValueError("existing /vendor_dlkm fstab entry is not ordered after /vendor and before /odm")
-        return text, {**existing, "changed": False, "already_present": True, "avb_mode": avb_mode}
+        return text, {**existing, "changed": False, "already_present": True}
 
     fs_mgr_tokens = ["wait", "logical", "first_stage_mount"]
     if vendor_slotselect:
         fs_mgr_tokens.append("slotselect")
-    fs_mgr_tokens.extend(avb_flags)
-    new_lines: list[str] = []
-    for fstype in fstype_list:
-        if fstype_list == ["ext4", "erofs"]:
-            mnt_opts = RIVENA_VENDOR_DLKM_OPTS[fstype]
-        else:
-            mnt_opts = "noatime,ro,errors=panic"
-        new_lines.append(
-            f"{'vendor_dlkm':<56}"
-            f"{'/vendor_dlkm':<23}"
-            f"{fstype:<8}"
-            f"{mnt_opts:<53}"
-            f"{','.join(fs_mgr_tokens)}"
-        )
+    new_lines = [
+        f"{'vendor_dlkm':<56}"
+        f"{'/vendor_dlkm':<23}"
+        f"{fstype:<8}"
+        f"{RIVENA_VENDOR_DLKM_OPTS[fstype]:<53}"
+        f"{','.join(fs_mgr_tokens)}"
+        for fstype in VENDOR_DLKM_REQUIRED_FSTYPES
+    ]
     insert_at = max(vendor_indices) + 1
     updated = list(lines)
     updated[insert_at:insert_at] = new_lines
@@ -482,7 +401,7 @@ def patch_first_stage_fstab_vendor_dlkm(
     )
     if not ok or verified is None:
         raise ValueError("patched fstab failed /vendor_dlkm readback validation")
-    return out_text, {**verified, "changed": True, "already_present": False, "avb_mode": avb_mode}
+    return out_text, {**verified, "changed": True, "already_present": False}
 
 
 def build_bootconfig_trailer(bootconfig: str) -> bytes:
@@ -503,8 +422,6 @@ def rebuild_ramdisk(
     bootconfig: str | None = None,
     *,
     vendor_dlkm_fstab: bool = False,
-    vendor_dlkm_avb: str = "match-vendor",
-    vendor_dlkm_fstypes: tuple[str, ...] = ("ext4",),
     expected_slotselect: bool | None = None,
 ) -> bytes:
     cpio_in, _old_footer = decompress_ramdisk(stock_ramdisk)
@@ -529,15 +446,13 @@ def rebuild_ramdisk(
             fstab_found = True
             patched_text, _info = patch_first_stage_fstab_vendor_dlkm(
                 data.decode("utf-8", errors="replace"),
-                avb_mode=vendor_dlkm_avb,
                 expected_slotselect=expected_slotselect,
-                fstypes=vendor_dlkm_fstypes,
             )
             data = patched_text.encode("utf-8")
         filtered.append((name, fields, data))
 
     if vendor_dlkm_fstab and not fstab_found:
-        raise ValueError("stock ramdisk missing fstab.qcom required for --vendor-dlkm-fstab")
+        raise ValueError("stock ramdisk missing fstab.qcom required for vendor_dlkm mounting")
 
     def make_dir(dname: bytes, ino: int) -> tuple[bytes, list[int], bytes]:
         return (dname, [ino, stat.S_IFDIR | 0o755, 0, 0, 2, 0, 0, 0, 0, 0, 0, len(dname) + 1, 0], b"")
@@ -623,19 +538,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="none omits bootconfig token and #BOOTCONFIG ramdisk trailer (default); default emits legacy #BOOTCONFIG",
     )
     p.add_argument("--enforcing", choices=("yes", "no"), default="yes")
-    p.add_argument(
-        "--vendor-dlkm-fstab",
-        action="store_true",
-        help="Insert/verify first-stage /vendor_dlkm entry in ramdisk fstab.qcom "
-             "(auto-enabled for targets whose profile sets vendor_dlkm_auto_fstab)",
-    )
-    p.add_argument(
-        "--vendor-dlkm-avb",
-        choices=("match-vendor", "none", "avb"),
-        default=None,
-        help="AVB flag policy for patched /vendor_dlkm fstab entry "
-             "(default: target profile vendor_dlkm_avb or match-vendor)",
-    )
     p.add_argument("--ksu-init", type=Path)
     p.add_argument("--ksu-ko", type=Path)
     return p
@@ -672,18 +574,13 @@ def main(argv: list[str] | None = None) -> int:
             bootconfig_text += 'androidboot.selinux = "permissive"\n'
 
     expected_slotselect = target_expected_slotselect(args.target)
-    vendor_dlkm_layout = target_vendor_dlkm_profile(args.target)
-    vendor_dlkm_fstab = bool(args.vendor_dlkm_fstab or vendor_dlkm_layout["auto_fstab"])
-    vendor_dlkm_avb = args.vendor_dlkm_avb or str(vendor_dlkm_layout["avb"])
-    vendor_dlkm_fstypes = tuple(vendor_dlkm_layout["fstypes"])
+    vendor_dlkm_fstab = args.target in TARGETS_WITH_VENDOR_DLKM
     ramdisk = rebuild_ramdisk(
         meta["ramdisk"],
         ksu_init=args.ksu_init,
         ksu_ko=args.ksu_ko,
         bootconfig=bootconfig_text,
         vendor_dlkm_fstab=vendor_dlkm_fstab,
-        vendor_dlkm_avb=vendor_dlkm_avb,
-        vendor_dlkm_fstypes=vendor_dlkm_fstypes,
         expected_slotselect=expected_slotselect,
     )
     out_img = pack_boot_v2(meta, kernel_bytes, ramdisk, cmdline)
