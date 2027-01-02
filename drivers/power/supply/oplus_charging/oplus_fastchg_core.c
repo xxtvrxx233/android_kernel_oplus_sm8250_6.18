@@ -745,8 +745,9 @@ static ssize_t smartchg_soh_support_show(struct device *dev,
 {
 	struct oplus_bms_snapshot snap;
 
-	return sysfs_emit(buf, "%d\n", !oplus_bms_get_cached_snapshot(&snap) &&
-			  snap.valid && snap.soh > 0);
+	if (oplus_bms_get_cached_snapshot(&snap) || !snap.valid)
+		return sysfs_emit(buf, "%d\n", 0);
+	return sysfs_emit(buf, "%d\n", snap.smartchg_soh_support);
 }
 static DEVICE_ATTR_RO(smartchg_soh_support);
 

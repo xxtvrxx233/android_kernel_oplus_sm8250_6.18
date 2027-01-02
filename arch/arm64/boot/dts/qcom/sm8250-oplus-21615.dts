@@ -485,6 +485,11 @@
 };
 
 &i2c16 {
+	bq27541-battery@55 {
+		oplus,smart_chg_soh_support;
+		oplus,batt_soh_weighted_algorithm_support;
+	};
+
 	rk826_fastcg@a {
 		compatible = "oplus,rk826-fastcg";
 		reg = <0x0a>;

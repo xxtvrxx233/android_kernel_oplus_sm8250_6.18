@@ -122,6 +122,7 @@ struct oplus_bms_dev {
 	bool has_cache;
 	unsigned long last_refresh_jiffies;
 	u16 device_type;
+	int soh_support_flags;
 	int soc;
 	int real_soc;
 	int current_ua;
@@ -909,6 +910,8 @@ static int oplus_bms_refresh_locked(struct oplus_bms_dev *chip, bool sample_soh)
 		chip->snap.fcc_uah = chip->fcc_uah;
 		chip->snap.rm_uah = chip->rm_uah;
 		chip->snap.cycle_count = chip->cycles;
+		chip->snap.smartchg_soh_support = chip->soh_support_flags ?
+			chip->soh_support_flags : (chip->snap.soh > 0 ? 1 : 0);
 		chip->snap.flags = chip->flags;
 		chip->snap.device_type = chip->device_type;
 
@@ -1227,6 +1230,16 @@ static int oplus_bms_probe(struct i2c_client *client)
 		return -ENODEV;
 	}
 	chip->identity_valid = true;
+	if (of_property_read_bool(client->dev.of_node, "oplus,smart_chg_soh_support"))
+		chip->soh_support_flags |= BIT(0);
+	if (of_property_read_bool(client->dev.of_node, "oplus,batt_sn_support"))
+		chip->soh_support_flags |= BIT(1);
+	if (of_property_read_bool(client->dev.of_node,
+				  "oplus,batt_extern_gauge_sn_support"))
+		chip->soh_support_flags |= BIT(2);
+	if (of_property_read_bool(client->dev.of_node,
+				  "oplus,batt_soh_weighted_algorithm_support"))
+		chip->soh_support_flags |= BIT(3);
 	chip->cells = of_property_read_bool(client->dev.of_node, "qcom,batt_bq28z610") ? 2 : 1;
 	chip->snap.soh = -1;
 	chip->snap.qmax1 = -1;
@@ -1246,7 +1259,8 @@ static int oplus_bms_probe(struct i2c_client *client)
 	if (chip->snap.hmac < 0)
 		dev_warn(&client->dev, "gauge authentication unavailable: %d\n",
 			 chip->snap.hmac);
-	dev_info(&client->dev, "external gauge online, device_type=0x%04x\n", val);
+	dev_info(&client->dev, "external gauge online, device_type=0x%04x soh_flags=0x%x\n",
+		 val, chip->soh_support_flags);
 
 	chip->indio = devm_iio_device_alloc(&client->dev, 0);
 	if (!chip->indio)

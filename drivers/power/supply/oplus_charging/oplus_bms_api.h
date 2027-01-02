@@ -41,6 +41,7 @@ struct oplus_bms_snapshot {
 	u8 battinfo_hdr[2];
 	u8 battinfo_chk[4];
 	u8 battinfo_raw[26];
+	int smartchg_soh_support;	/* DT feature bitmask / legacy fallback */
 	u16 flags;
 	u16 device_type;
 };
