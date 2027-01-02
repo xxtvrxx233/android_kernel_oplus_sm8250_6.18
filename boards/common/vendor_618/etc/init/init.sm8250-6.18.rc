@@ -16,3 +16,10 @@ on property:sys.boot_completed=1
     # camera provider so it picks up newly registered video devices.
     exec_start rivena_modules
     restart vendor.camera-provider-2-4
+
+# Keep msm-adreno-tz and kgsl-busmon at balanced 6.18 defaults after vendor
+# post-boot completes (5.15 tuned mode writes mod_percent=200 and
+# sampling_interval=10000, which pins GPU at 587 MHz and increases lock contention).
+on property:vendor.post_boot.parsed=1 && property:ro.boot.sm8250_kernel=6.18
+    write /sys/class/kgsl/kgsl-3d0/devfreq/mod_percent 100
+    write /sys/class/devfreq/kgsl-busmon/sampling_interval 50000
