@@ -23,6 +23,7 @@
 #include <linux/regmap.h>
 #include <linux/slab.h>
 #include <linux/soc/qcom/smem.h>
+#include <linux/sprintf.h>
 #include <linux/types.h>
 #include <linux/workqueue.h>
 
@@ -69,6 +70,21 @@
 #define BQ28Z610_MAC_QMAX_SIZE_B	2
 #define BQ28Z610_QMAX_MIN		10
 #define BQ28Z610_QMAX_MAX		12000
+
+/* BQ28Z610 DataFlash write path for the OPLUS battinfo area. */
+#define BQ28Z610_BATT_WRITE_CHECKSUM_ADDR	0x60
+#define BQ28Z610_BATT_FIRST_USAGE_DATE_WADDR	0x404e
+#define BQ28Z610_BATT_UI_SOH_WADDR		0x4051
+#define BQ28Z610_BATT_UI_CC_WADDR		0x4053
+#define BQ28Z610_BATT_USED_FLAG_WADDR		0x4056
+#define BQ28Z610_DATAFLASH_MAX_WLEN		5
+#define BQ28Z610_SEAL_STATUS_CMD		0x0054
+#define BQ28Z610_SEAL_CMD			0x0030
+#define BQ28Z610_UNSEAL_CMD1			0x0414
+#define BQ28Z610_UNSEAL_CMD2			0x3672
+#define BQ28Z610_SEAL_BIT			(BIT(0) | BIT(1))
+#define BQ28Z610_SEAL_VALUE			3
+#define BQ28Z610_SEAL_POLL_RETRY		100
 
 #define BQ_CTRL_DEVICE_TYPE		0x0001
 #define BQ_DEVICE_TYPE_BQ28Z610		0xffa5
@@ -497,6 +513,252 @@ static void bq_read_qmax_locked(struct oplus_bms_dev *chip)
 		break;
 	}
 }
+
+static int bq_write_block_locked(struct oplus_bms_dev *chip, u8 reg,
+				 const u8 *buf, size_t len)
+{
+	struct i2c_msg msg;
+	u8 tx[16];
+	int rc;
+
+	if (len + 1 > sizeof(tx))
+		return -EINVAL;
+	tx[0] = reg;
+	memcpy(tx + 1, buf, len);
+	msg.addr = chip->client->addr;
+	msg.flags = 0;
+	msg.len = len + 1;
+	msg.buf = tx;
+	rc = i2c_transfer(chip->client->adapter, &msg, 1);
+	return rc == 1 ? 0 : (rc < 0 ? rc : -EIO);
+}
+
+static int bq_sealed_locked(struct oplus_bms_dev *chip)
+{
+	u8 buf[4] = { 0 };
+	int rc;
+
+	rc = bq_tx_subcmd_locked(chip, BQ28Z610_SEAL_STATUS_CMD);
+	if (rc)
+		return rc;
+	usleep_range(10000, 12000);
+	rc = bq_read_block(chip, BQ28Z610_MAC_CELL_EN_ADDR, buf, sizeof(buf));
+	if (rc)
+		return rc;
+	return (buf[3] & BQ28Z610_SEAL_BIT) == BQ28Z610_SEAL_VALUE;
+}
+
+static int bq_unseal_locked(struct oplus_bms_dev *chip)
+{
+	int rc, sealed;
+
+	sealed = bq_sealed_locked(chip);
+	if (sealed < 0)
+		return sealed;
+	if (!sealed)
+		return 0;
+
+	rc = bq_tx_subcmd_locked(chip, BQ28Z610_UNSEAL_CMD1);
+	if (rc)
+		return rc;
+	usleep_range(10000, 12000);
+	rc = bq_tx_subcmd_locked(chip, BQ28Z610_UNSEAL_CMD2);
+	if (rc)
+		return rc;
+	usleep_range(100000, 110000);
+
+	sealed = bq_sealed_locked(chip);
+	if (sealed < 0)
+		return sealed;
+	return sealed ? -EACCES : 0;
+}
+
+static int bq_reseal_locked(struct oplus_bms_dev *chip)
+{
+	int i, rc, sealed;
+
+	sealed = bq_sealed_locked(chip);
+	if (sealed < 0)
+		return sealed;
+	if (sealed)
+		return 0;
+
+	rc = bq_tx_subcmd_locked(chip, BQ28Z610_SEAL_CMD);
+	if (rc)
+		return rc;
+	usleep_range(100000, 110000);
+	for (i = 0; i < BQ28Z610_SEAL_POLL_RETRY; i++) {
+		sealed = bq_sealed_locked(chip);
+		if (sealed < 0)
+			return sealed;
+		if (sealed)
+			return 0;
+		usleep_range(10000, 12000);
+	}
+	return -ETIMEDOUT;
+}
+
+/*
+ * Write one field into the gauge DataFlash using the stock OPLUS sequence:
+ * unseal, block-write {addr_lo, addr_hi, data..., checksum} to 0x3e,
+ * write the block checksum {0xff - sum, len + 2} to 0x60, then re-seal.
+ */
+static int bq_write_dataflash_locked(struct oplus_bms_dev *chip, u16 waddr,
+				     const u8 *data, size_t data_len)
+{
+	u8 write_data[BQ28Z610_DATAFLASH_MAX_WLEN];
+	u8 check_data[2];
+	size_t len, i;
+	int rc, sealed, sum = 0;
+
+	if (!data_len || 2 + data_len + 1 > sizeof(write_data))
+		return -EINVAL;
+
+	write_data[0] = waddr & 0xff;
+	write_data[1] = waddr >> 8;
+	memcpy(write_data + 2, data, data_len);
+	for (i = 0; i < data_len; i++)
+		sum += data[i];
+	len = 2 + data_len + 1;
+	write_data[2 + data_len] = (BQ28Z610_BATTINFO_CHK_BASE - sum) & 0xff;
+
+	check_data[1] = len + 2;
+	rc = bq_unseal_locked(chip);
+	if (rc)
+		return rc;
+
+	rc = bq_write_block_locked(chip, BQ28Z610_MAC_CELL_EN_ADDR, write_data, len);
+	usleep_range(1000, 1500);
+	if (!rc) {
+		check_data[0] = BQ28Z610_BATTINFO_CHK_BASE;
+		for (i = 0; i < len; i++)
+			check_data[0] -= write_data[i];
+		rc = bq_write_block_locked(chip, BQ28Z610_BATT_WRITE_CHECKSUM_ADDR,
+					   check_data, sizeof(check_data));
+		usleep_range(1000, 1500);
+	}
+
+	sealed = bq_reseal_locked(chip);
+	return rc ? rc : sealed;
+}
+
+static int bms_battinfo_write_begin(struct oplus_bms_dev *chip)
+{
+	if (chip->device_type != BQ_DEVICE_TYPE_BQ28Z610)
+		return -EOPNOTSUPP;
+	if (!atomic_read(&g_bms_allow_reading) || atomic_read(&g_bms_sv_active))
+		return -EBUSY;
+	return 0;
+}
+
+int oplus_bms_set_ui_soh(int ui_soh)
+{
+	struct oplus_bms_dev *chip = READ_ONCE(g_oplus_bms);
+	u8 data;
+	int rc;
+
+	if (!chip)
+		return -ENODEV;
+	if (ui_soh < 0 || ui_soh > 100)
+		return -EINVAL;
+	mutex_lock(&chip->lock);
+	rc = bms_battinfo_write_begin(chip);
+	if (!rc) {
+		data = ui_soh;
+		rc = bq_write_dataflash_locked(chip, BQ28Z610_BATT_UI_SOH_WADDR,
+					       &data, 1);
+		if (!rc)
+			chip->snap.ui_soh = ui_soh;
+	}
+	mutex_unlock(&chip->lock);
+	return rc;
+}
+EXPORT_SYMBOL_GPL(oplus_bms_set_ui_soh);
+
+int oplus_bms_set_ui_cc(int ui_cc)
+{
+	struct oplus_bms_dev *chip = READ_ONCE(g_oplus_bms);
+	u8 data[2];
+	int rc;
+
+	if (!chip)
+		return -ENODEV;
+	if (ui_cc < 0 || ui_cc > 0xffff)
+		return -EINVAL;
+	mutex_lock(&chip->lock);
+	rc = bms_battinfo_write_begin(chip);
+	if (!rc) {
+		data[0] = ui_cc & 0xff;
+		data[1] = ui_cc >> 8;
+		rc = bq_write_dataflash_locked(chip, BQ28Z610_BATT_UI_CC_WADDR,
+					       data, sizeof(data));
+		if (!rc)
+			chip->snap.ui_cc = ui_cc;
+	}
+	mutex_unlock(&chip->lock);
+	return rc;
+}
+EXPORT_SYMBOL_GPL(oplus_bms_set_ui_cc);
+
+int oplus_bms_set_used_flag(int used_flag)
+{
+	struct oplus_bms_dev *chip = READ_ONCE(g_oplus_bms);
+	u8 data;
+	int rc;
+
+	if (!chip)
+		return -ENODEV;
+	if (used_flag < 0 || used_flag > 0xff)
+		return -EINVAL;
+	mutex_lock(&chip->lock);
+	rc = bms_battinfo_write_begin(chip);
+	if (!rc) {
+		data = used_flag;
+		rc = bq_write_dataflash_locked(chip, BQ28Z610_BATT_USED_FLAG_WADDR,
+					       &data, 1);
+		if (!rc)
+			chip->snap.used_flag = used_flag;
+	}
+	mutex_unlock(&chip->lock);
+	return rc;
+}
+EXPORT_SYMBOL_GPL(oplus_bms_set_used_flag);
+
+int oplus_bms_set_first_usage_date(const char *date)
+{
+	struct oplus_bms_dev *chip = READ_ONCE(g_oplus_bms);
+	int year, month, day, rc;
+	u16 raw;
+	u8 data[2];
+
+	if (!chip)
+		return -ENODEV;
+	if (!date)
+		return -EINVAL;
+	if (sscanf(date, "%d-%d-%d", &year, &month, &day) != 3)
+		return -EINVAL;
+	if (year < 1980 || year > 2107 || month < 0 || month > 12 ||
+	    day < 0 || day > 31)
+		return -EINVAL;
+
+	raw = (((year - 1980) & 0x7f) << 9) | ((month & 0xf) << 5) |
+	      (day & 0x1f);
+	data[0] = raw & 0xff;
+	data[1] = raw >> 8;
+
+	mutex_lock(&chip->lock);
+	rc = bms_battinfo_write_begin(chip);
+	if (!rc) {
+		rc = bq_write_dataflash_locked(chip,
+					       BQ28Z610_BATT_FIRST_USAGE_DATE_WADDR,
+					       data, sizeof(data));
+		if (!rc)
+			chip->snap.first_usage_date = raw;
+	}
+	mutex_unlock(&chip->lock);
+	return rc;
+}
+EXPORT_SYMBOL_GPL(oplus_bms_set_first_usage_date);
 
 /* ZY0603 has an unreliable SOH register. Read both Qmax values
  * only in a normal gauge window, never extend a VOOC reply transaction.
@@ -969,10 +1231,10 @@ static int oplus_bms_probe(struct i2c_client *client)
 	chip->snap.soh = -1;
 	chip->snap.qmax1 = -1;
 	chip->snap.qmax2 = -1;
-	chip->snap.ui_soh = -1;
-	chip->snap.ui_cc = -1;
-	chip->snap.used_flag = -1;
-	chip->snap.first_usage_date = -1;
+	chip->snap.ui_soh = 0;
+	chip->snap.ui_cc = 0;
+	chip->snap.used_flag = 0;
+	chip->snap.first_usage_date = 0;
 	chip->snap.manu_date = -1;
 	if (of_property_read_u32(client->dev.of_node, "charge-full-design-microamp-hours",
 				 &design_uah) || design_uah < 500000 || design_uah > 20000000)

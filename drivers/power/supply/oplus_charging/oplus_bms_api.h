@@ -45,6 +45,12 @@ struct oplus_bms_snapshot {
 	u16 device_type;
 };
 
+/* Gauge DataFlash write-back for the OPLUS eco-design battinfo area. */
+int oplus_bms_set_ui_soh(int ui_soh);
+int oplus_bms_set_ui_cc(int ui_cc);
+int oplus_bms_set_used_flag(int used_flag);
+int oplus_bms_set_first_usage_date(const char *date);
+
 /*
  * Control whether normal power_supply / IIO readers are permitted to issue
  * live I2C transactions on the shared gauge/RK826 bus.  When set to false,

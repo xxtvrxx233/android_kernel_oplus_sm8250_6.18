@@ -751,46 +751,109 @@ static ssize_t smartchg_soh_support_show(struct device *dev,
 static DEVICE_ATTR_RO(smartchg_soh_support);
 
 /*
- * ColorOS charger V11 reads these UI fields independently of the
- * writable charge-limit control.  Report only values present in the BMS
- * cache instead of substituting a nominal battery health value.
+ * Gauge-backed UI battinfo fields.  ColorOS charger V11/V12 read and write
+ * these through the kernel; the values live in the BQ28Z610 DataFlash area.
  */
 static ssize_t battery_ui_cc_show(struct device *dev,
 				  struct device_attribute *attr, char *buf)
 {
 	struct oplus_bms_snapshot snap;
 
-	if (oplus_bms_get_cached_snapshot(&snap) || !snap.valid ||
-	    snap.cycle_count < 0)
+	if (oplus_bms_get_cached_snapshot(&snap) || !snap.valid)
 		return -ENODATA;
-	return sysfs_emit(buf, "%d\n", snap.cycle_count);
+	return sysfs_emit(buf, "%d\n", snap.ui_cc);
 }
-static DEVICE_ATTR_RO(battery_ui_cc);
+
+static ssize_t battery_ui_cc_store(struct device *dev,
+				   struct device_attribute *attr,
+				   const char *buf, size_t count)
+{
+	int val, rc;
+
+	if (kstrtoint(buf, 0, &val))
+		return -EINVAL;
+	rc = oplus_bms_set_ui_cc(val);
+	return rc ? rc : count;
+}
+static DEVICE_ATTR_RW(battery_ui_cc);
 
 static ssize_t battery_ui_soh_show(struct device *dev,
 				   struct device_attribute *attr, char *buf)
 {
 	struct oplus_bms_snapshot snap;
 
-	if (oplus_bms_get_cached_snapshot(&snap) || !snap.valid || snap.soh < 0)
+	if (oplus_bms_get_cached_snapshot(&snap) || !snap.valid)
 		return -ENODATA;
-	return sysfs_emit(buf, "%d\n", snap.soh);
+	return sysfs_emit(buf, "%d\n", snap.ui_soh);
 }
-static DEVICE_ATTR_RO(battery_ui_soh);
+
+static ssize_t battery_ui_soh_store(struct device *dev,
+				    struct device_attribute *attr,
+				    const char *buf, size_t count)
+{
+	int val, rc;
+
+	if (kstrtoint(buf, 0, &val))
+		return -EINVAL;
+	rc = oplus_bms_set_ui_soh(val);
+	return rc ? rc : count;
+}
+static DEVICE_ATTR_RW(battery_ui_soh);
 
 static ssize_t battery_used_flag_show(struct device *dev,
 				      struct device_attribute *attr, char *buf)
 {
 	struct oplus_bms_snapshot snap;
 
-	if (oplus_bms_get_cached_snapshot(&snap) || !snap.valid ||
-	    snap.cycle_count < 0)
+	if (oplus_bms_get_cached_snapshot(&snap) || !snap.valid)
 		return -ENODATA;
-
-	/* The gauge exposes completed cycles, not replacement history. */
-	return sysfs_emit(buf, "%d\n", snap.cycle_count > 0);
+	return sysfs_emit(buf, "%d\n", snap.used_flag);
 }
-static DEVICE_ATTR_RO(battery_used_flag);
+
+static ssize_t battery_used_flag_store(struct device *dev,
+				       struct device_attribute *attr,
+				       const char *buf, size_t count)
+{
+	int val, rc;
+
+	if (kstrtoint(buf, 0, &val))
+		return -EINVAL;
+	rc = oplus_bms_set_used_flag(val);
+	return rc ? rc : count;
+}
+static DEVICE_ATTR_RW(battery_used_flag);
+
+static ssize_t battery_first_usage_date_show(struct device *dev,
+					     struct device_attribute *attr,
+					     char *buf)
+{
+	struct oplus_bms_snapshot snap;
+	unsigned int date;
+
+	if (oplus_bms_get_cached_snapshot(&snap) || !snap.valid)
+		return -ENODATA;
+	date = (u16)snap.first_usage_date;
+	return sysfs_emit(buf, "%d-%02d-%02d\n",
+			  ((date >> 9) & 0x7f) + 1980,
+			  (date >> 5) & 0x0f, date & 0x1f);
+}
+
+static ssize_t battery_first_usage_date_store(struct device *dev,
+					      struct device_attribute *attr,
+					      const char *buf, size_t count)
+{
+	char tmp[32];
+	int rc;
+
+	if (!count || count >= sizeof(tmp))
+		return -EINVAL;
+	memcpy(tmp, buf, count);
+	tmp[count] = '\0';
+	strim(tmp);
+	rc = oplus_bms_set_first_usage_date(tmp);
+	return rc ? rc : count;
+}
+static DEVICE_ATTR_RW(battery_first_usage_date);
 
 static ssize_t chg_path_show(struct device *dev,
 			     struct device_attribute *attr, char *buf)
@@ -1006,6 +1069,7 @@ static struct attribute *oplus_battery_attrs[] = {
 	&dev_attr_battery_ui_cc.attr,
 	&dev_attr_battery_ui_soh.attr,
 	&dev_attr_battery_used_flag.attr,
+	&dev_attr_battery_first_usage_date.attr,
 	&dev_attr_rechg_soc.attr,
 	NULL,
 };
